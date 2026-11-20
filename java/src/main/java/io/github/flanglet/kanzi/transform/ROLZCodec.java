@@ -435,12 +435,14 @@ public class ROLZCodec implements ByteTransform {
         return false;
 
       final int count = input.length;
+      final int outputLimit = Math.min(output.length, output.array.length);
 
-      if (output.length - output.index < this.getMaxEncodedLength(count))
+      if (outputLimit - output.index < this.getMaxEncodedLength(count))
         return false;
 
       final byte[] src = input.array;
       final byte[] dst = output.array;
+      final int savedOutputIndex = output.index;
       final int srcEnd = input.index + count - 4;
       Memory.BigEndian.writeInt32(dst, output.index, count);
       int sizeChunk = Math.min(count, CHUNK_SIZE);
@@ -600,8 +602,8 @@ public class ROLZCodec implements ByteTransform {
         }
 
         // Emit last chunk literals
-        srcIdx = sizeChunk;
-        final int litLen = srcIdx - (firstLitIdx - startChunk);
+        srcIdx = endChunk;
+        final int litLen = srcIdx - firstLitIdx;
 
         if (tkBuf.index != 0) {
           // At least one match to emit
@@ -647,9 +649,9 @@ public class ROLZCodec implements ByteTransform {
         // Copy bitstream array to output
         final int bufLength = baos.size();
 
-        if (dstIdx + bufLength > dst.length) {
+        if (dstIdx + bufLength > outputLimit) {
           output.index = dstIdx;
-          input.index = srcIdx;
+          input.index = startChunk;
           return false;
         }
 
@@ -657,25 +659,20 @@ public class ROLZCodec implements ByteTransform {
         startChunk = endChunk;
       }
 
-      if (dstIdx + 4 > dst.length) {
+      if (dstIdx + 4 > outputLimit) {
         output.index = dstIdx;
         input.index = startChunk;
         return false;
       }
 
-      if (dstIdx + 4 > output.length) {
-        input.index = srcEnd;
-      } else {
-        // Emit last literals
-        dst[dstIdx++] = src[srcEnd];
-        dst[dstIdx++] = src[srcEnd + 1];
-        dst[dstIdx++] = src[srcEnd + 2];
-        dst[dstIdx++] = src[srcEnd + 3];
-        input.index = srcEnd + 4;
-      }
-
+      // Emit last literals
+      dst[dstIdx++] = src[srcEnd];
+      dst[dstIdx++] = src[srcEnd + 1];
+      dst[dstIdx++] = src[srcEnd + 2];
+      dst[dstIdx++] = src[srcEnd + 3];
+      input.index = srcEnd + 4;
       output.index = dstIdx;
-      return (input.index == srcEnd + 4) && ((dstIdx - output.index) < count);
+      return (input.index == srcEnd + 4) && ((dstIdx - savedOutputIndex) < count);
     }
 
 
@@ -1198,12 +1195,14 @@ public class ROLZCodec implements ByteTransform {
         return false;
 
       final int count = input.length;
+      final int outputLimit = Math.min(output.length, output.array.length);
 
-      if (output.length - output.index < this.getMaxEncodedLength(count))
+      if (outputLimit - output.index < this.getMaxEncodedLength(count))
         return false;
 
       final byte[] src = input.array;
       final byte[] dst = output.array;
+      final int savedOutputIndex = output.index;
       final int srcEnd = input.index + count - 4;
       Memory.BigEndian.writeInt32(dst, output.index, count);
       int sizeChunk = Math.min(count, CHUNK_SIZE);
@@ -1298,7 +1297,7 @@ public class ROLZCodec implements ByteTransform {
       re.dispose();
       input.index = srcIdx;
       output.index = sba1.index;
-      return (input.index == srcEnd + 4) && ((output.index - sba1.index) < count);
+      return (input.index == srcEnd + 4) && ((sba1.index - savedOutputIndex) < count);
     }
 
 
