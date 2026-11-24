@@ -19,9 +19,7 @@
 package io.github.flanglet.kanzi.transform;
 
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.Map;
-import java.util.PriorityQueue;
 import io.github.flanglet.kanzi.ByteTransform;
 import io.github.flanglet.kanzi.Global;
 import io.github.flanglet.kanzi.Memory;
@@ -123,10 +121,14 @@ public class AliasCodec implements ByteTransform {
     Global.computeHistogramOrder0(src, srcIdx, count, freqs0, false);
     int n0 = 0;
     int[] absent = new int[256];
+    int[] present = new int[256];
+    int nPres = 0;
 
     for (int i = 0; i < 256; i++) {
       if (freqs0[i] == 0)
         absent[n0++] = i;
+      else
+        present[nPres++] = i;
     }
 
     if (n0 < 16)
@@ -165,6 +167,7 @@ public class AliasCodec implements ByteTransform {
 
         if (n0 >= 252) {
           // 4 symbols or less
+          final int srcEnd = input.index + count;
           dst[dstIdx++] = (byte) (count & 3);
 
           if ((count & 3) > 2)
@@ -176,7 +179,23 @@ public class AliasCodec implements ByteTransform {
           if ((count & 3) > 0)
             dst[dstIdx++] = src[srcIdx++];
 
-          while (srcIdx < count) {
+          final int end16 = srcEnd - 15;
+
+          while (srcIdx < end16) {
+            final int b0 = (map8[src[srcIdx + 0] & 0xFF] << 6) | (map8[src[srcIdx + 1] & 0xFF] << 4)
+                | (map8[src[srcIdx + 2] & 0xFF] << 2) | map8[src[srcIdx + 3] & 0xFF];
+            final int b1 = (map8[src[srcIdx + 4] & 0xFF] << 6) | (map8[src[srcIdx + 5] & 0xFF] << 4)
+                | (map8[src[srcIdx + 6] & 0xFF] << 2) | map8[src[srcIdx + 7] & 0xFF];
+            final int b2 = (map8[src[srcIdx + 8] & 0xFF] << 6) | (map8[src[srcIdx + 9] & 0xFF] << 4)
+                | (map8[src[srcIdx + 10] & 0xFF] << 2) | map8[src[srcIdx + 11] & 0xFF];
+            final int b3 = (map8[src[srcIdx + 12] & 0xFF] << 6) | (map8[src[srcIdx + 13] & 0xFF] << 4)
+                | (map8[src[srcIdx + 14] & 0xFF] << 2) | map8[src[srcIdx + 15] & 0xFF];
+            Memory.LittleEndian.writeInt32(dst, dstIdx, b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            srcIdx += 16;
+            dstIdx += 4;
+          }
+
+          while (srcIdx < srcEnd) {
             dst[dstIdx++] =
                 (byte) ((map8[src[srcIdx + 0] & 0xFF] << 6) | (map8[src[srcIdx + 1] & 0xFF] << 4)
                     | (map8[src[srcIdx + 2] & 0xFF] << 2) | map8[src[srcIdx + 3] & 0xFF]);
@@ -184,94 +203,151 @@ public class AliasCodec implements ByteTransform {
           }
         } else {
           // 16 symbols or less
+          final int srcEnd = input.index + count;
           dst[dstIdx++] = (byte) (count & 1);
 
           if ((count & 1) != 0)
             dst[dstIdx++] = src[srcIdx++];
 
-          while (srcIdx < count) {
+          final int end8 = srcEnd - 7;
+
+          while (srcIdx < end8) {
+            final int b0 = (map8[src[srcIdx + 0] & 0xFF] << 4) | map8[src[srcIdx + 1] & 0xFF];
+            final int b1 = (map8[src[srcIdx + 2] & 0xFF] << 4) | map8[src[srcIdx + 3] & 0xFF];
+            final int b2 = (map8[src[srcIdx + 4] & 0xFF] << 4) | map8[src[srcIdx + 5] & 0xFF];
+            final int b3 = (map8[src[srcIdx + 6] & 0xFF] << 4) | map8[src[srcIdx + 7] & 0xFF];
+            Memory.LittleEndian.writeInt32(dst, dstIdx, b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            srcIdx += 8;
+            dstIdx += 4;
+          }
+
+          while (srcIdx < srcEnd) {
             dst[dstIdx++] = (byte) ((map8[src[srcIdx] & 0xFF] << 4) | map8[src[srcIdx + 1] & 0xFF]);
             srcIdx += 2;
           }
         }
       }
     } else {
-      // Digram encoding
-      final int maxAliases = n0;
-      PriorityQueue<Alias> t = new PriorityQueue<>(maxAliases, WORST_ALIAS_COMPARATOR);
+      // Digram encoding: fixed primitive min-heap packing ((long) freq << 16) | val
+      final long[] heap = new long[n0];
+      int heapSize = 0;
+      long minKey = 1L << 16;
 
       {
-        // Find missing 2-byte symbols
         int[][] freqs1 = new int[256][256];
-        Global.computeHistogramOrder1(src, srcIdx, count, freqs1, false);
-        int n1 = 0;
+        Global.computeHistogramOrder1(src, srcIdx, srcIdx + count, freqs1, false);
 
-        for (int i = 0; i < 65536; i++) {
-          if (freqs1[i >> 8][i & 0xFF] == 0)
-            continue;
+        // Scan present symbol pairs to retain the top n0 most frequent digrams
+        for (int hiIdx = 0; hiIdx < nPres; hiIdx++) {
+          final int hi = present[hiIdx];
+          final int[] row = freqs1[hi];
+          final int base = hi << 8;
 
-          Alias alias = new Alias(i, freqs1[i >> 8][i & 0xFF]);
+          for (int loIdx = 0; loIdx < nPres; loIdx++) {
+            final int lo = present[loIdx];
+            final int f = row[lo];
 
-          if (t.size() < maxAliases) {
-            t.add(alias);
-          } else if (WORST_ALIAS_COMPARATOR.compare(alias, t.peek()) > 0) {
-            t.poll();
-            t.add(alias);
+            if (f == 0)
+              continue;
+
+            final long key = ((long) f << 16) | (base | lo);
+
+            if (heapSize < n0) {
+              heapSize = heapPush(heap, heapSize, key);
+              if (heapSize == n0)
+                minKey = heap[0];
+            } else if (key > minKey) {
+              heapReplaceRoot(heap, n0, key);
+              minKey = heap[0];
+            }
           }
-
-          n1++;
         }
 
-        if (n1 < n0) {
-          // Fewer distinct 2-byte symbols than 1-byte symbols
-          n0 = n1;
+        if (freqs0[0] == 0) {
+          final int lo = src[srcIdx] & 0xFF;
+          final int f = freqs1[0][lo];
 
-          if (n0 < 16)
-            return false;
+          if (f != 0) {
+            final long key = ((long) f << 16) | lo;
+
+            if (heapSize < n0) {
+              heapSize = heapPush(heap, heapSize, key);
+              if (heapSize == n0)
+                minKey = heap[0];
+            } else if (key > minKey) {
+              heapReplaceRoot(heap, n0, key);
+              minKey = heap[0];
+            }
+          }
         }
       }
 
-      int[] map16 = new int[65536];
+      if (heapSize < n0) {
+        // Fewer distinct 2-byte symbols than 1-byte symbols
+        n0 = heapSize;
 
-      // Build map symbol -> alias
-      for (int i = 0; i < 65536; i++)
-        map16[i] = (i >> 8) | 0x100;
+        if (n0 < 16)
+          return false;
+      }
 
       int savings = 0;
-      dst[output.index] = (byte) n0;
-      dst[output.index + 1] = (byte) 0;
-      dstIdx += 2;
-      Alias[] aliases = t.toArray(new Alias[0]);
-      Arrays.sort(aliases);
 
-      // Header: emit map data
-      for (int i = 0; i < n0; i++) {
-        Alias sd = aliases[i];
-        savings += sd.freq; // ignore factor 2
-        final int idx = sd.val;
-        map16[idx] = absent[i] | 0x200;
-        dst[dstIdx] = (byte) (idx >> 8);
-        dst[dstIdx + 1] = (byte) idx;
-        dst[dstIdx + 2] = (byte) absent[i];
-        dstIdx += 3;
-      }
+      for (int i = 0; i < n0; i++)
+        savings += (int) (heap[i] >>> 16);
 
       // Worth it?
       if (savings < count / 20)
         return false;
 
-      final int srcEnd = input.index + count - 1;
+      // Sort ascending and read from end so the most frequent digrams get the first aliases
+      Arrays.sort(heap, 0, n0);
 
-      // Emit aliased data
-      while (srcIdx < srcEnd) {
-        final int alias = map16[((src[srcIdx] & 0xFF) << 8) | (src[srcIdx + 1] & 0xFF)];
-        dst[dstIdx++] = (byte) alias;
-        srcIdx += (alias >>> 8);
+      // Build branchless symbol -> alias lookup (upper byte holds src advance: 1 or 2)
+      short[] map16 = new short[65536];
+      short[] row0 = new short[256];
+
+      for (int j = 0; j < 256; j++)
+        row0[j] = (short) (0x100 | j);
+
+      for (int j = 0; j < nPres; j++)
+        System.arraycopy(row0, 0, map16, present[j] << 8, 256);
+
+      dst[output.index] = (byte) n0;
+      dst[output.index + 1] = (byte) 0;
+      dstIdx += 2;
+
+      // Header: emit map data
+      for (int i = 0; i < n0; i++) {
+        final int idx = (int) (heap[n0 - 1 - i] & 0xFFFF);
+        final int hi = idx >>> 8;
+        final int lo = idx & 0xFF;
+        map16[(lo << 8) | hi] = (short) (0x200 | absent[i]);
+        dst[dstIdx] = (byte) hi;
+        dst[dstIdx + 1] = (byte) lo;
+        dst[dstIdx + 2] = (byte) absent[i];
+        dstIdx += 3;
       }
 
-      if (srcIdx != srcEnd + 1) {
-        dst[output.index + 1] = (byte) 1;
-        dst[dstIdx++] = src[srcIdx++];
+      final int encodedLen = (count >= 4096)
+          ? encodeDigram8(src, srcIdx, dst, dstIdx, output.index + 1, count, map16)
+          : -1;
+
+      if (encodedLen >= 0) {
+        dstIdx = encodedLen;
+        srcIdx += count;
+      } else {
+        final int srcEnd = input.index + count - 1;
+
+        while (srcIdx < srcEnd) {
+          final int alias = map16[Memory.LittleEndian.readInt16(src, srcIdx)];
+          dst[dstIdx++] = (byte) alias;
+          srcIdx += (alias >>> 8);
+        }
+
+        if (srcIdx != srcEnd + 1) {
+          dst[output.index + 1] = (byte) 1;
+          dst[dstIdx++] = src[srcIdx++];
+        }
       }
     }
 
@@ -281,10 +357,153 @@ public class AliasCodec implements ByteTransform {
     return res;
   }
 
-  private static final Comparator<Alias> WORST_ALIAS_COMPARATOR = (first, second) -> {
-    final int r = Integer.compare(first.freq, second.freq);
-    return r != 0 ? r : Integer.compare(first.val, second.val);
-  };
+  private static int heapPush(long[] heap, int size, long key) {
+    int i = size;
+    while (i > 0) {
+      int p = (i - 1) >>> 1;
+      if (heap[p] <= key)
+        break;
+      heap[i] = heap[p];
+      i = p;
+    }
+    heap[i] = key;
+    return size + 1;
+  }
+
+  private static void heapReplaceRoot(long[] heap, int size, long key) {
+    int i = 0;
+    final int half = size >>> 1;
+    while (i < half) {
+      int child = (i << 1) + 1;
+      int right = child + 1;
+      if ((right < size) && (heap[right] < heap[child]))
+        child = right;
+      if (key <= heap[child])
+        break;
+      heap[i] = heap[child];
+      i = child;
+    }
+    heap[i] = key;
+  }
+
+  // Encode src in 8 parallel streams so the CPU is not bottlenecked by a single
+  // serial dependency chain. Since digrams advance by 1 or 2 bytes, chunk k - 1
+  // stops at m or m + 1; stepping from both offsets until they meet at conv[k]
+  // gives a safe starting point (or -1 if not met in 64 steps).
+  private static int encodeDigram8(byte[] src, int srcStart, byte[] dst, int dstStart,
+      int adjustIdx, int count, short[] map16) {
+    final int srcEnd = count - 1;
+    final int step = srcEnd >>> 3;
+    int[] end = new int[8];
+    int[] conv = new int[8];
+
+    // Chunk k - 1 stops at or just past split, so chunk k can safely start
+    // wherever parses from split and split + 1 first meet.
+    for (int k = 1; k < 8; k++) {
+      final int split = k * step;
+      end[k - 1] = split;
+      int pos0 = split;
+      int pos1 = split + 1;
+
+      for (int steps = 64; (pos0 != pos1) && (steps > 0) && (pos0 < srcEnd) && (pos1 < srcEnd); steps--) {
+        if (pos0 < pos1)
+          pos0 += (map16[Memory.LittleEndian.readInt16(src, srcStart + pos0)] >>> 8);
+        else
+          pos1 += (map16[Memory.LittleEndian.readInt16(src, srcStart + pos1)] >>> 8);
+      }
+
+      if ((pos0 != pos1) || (pos0 >= srcEnd))
+        return -1;
+
+      conv[k] = pos0;
+    }
+
+    end[7] = srcEnd;
+
+    int s0 = srcStart;
+    int s1 = srcStart + conv[1];
+    int s2 = srcStart + conv[2];
+    int s3 = srcStart + conv[3];
+    int s4 = srcStart + conv[4];
+    int s5 = srcStart + conv[5];
+    int s6 = srcStart + conv[6];
+    int s7 = srcStart + conv[7];
+
+    int d0 = dstStart;
+    int d1 = dstStart + conv[1];
+    int d2 = dstStart + conv[2];
+    int d3 = dstStart + conv[3];
+    int d4 = dstStart + conv[4];
+    int d5 = dstStart + conv[5];
+    int d6 = dstStart + conv[6];
+    int d7 = dstStart + conv[7];
+
+    final int e0 = srcStart + end[0];
+    final int e1 = srcStart + end[1];
+    final int e2 = srcStart + end[2];
+    final int e3 = srcStart + end[3];
+    final int e4 = srcStart + end[4];
+    final int e5 = srcStart + end[5];
+    final int e6 = srcStart + end[6];
+    final int e7 = srcStart + end[7];
+
+    // Run all 8 streams in parallel while every chunk still has input
+    while ((s0 < e0) && (s1 < e1) && (s2 < e2) && (s3 < e3)
+        && (s4 < e4) && (s5 < e5) && (s6 < e6) && (s7 < e7)) {
+      int a = map16[Memory.LittleEndian.readInt16(src, s0)]; dst[d0++] = (byte) a; s0 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s1)]; dst[d1++] = (byte) a; s1 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s2)]; dst[d2++] = (byte) a; s2 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s3)]; dst[d3++] = (byte) a; s3 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s4)]; dst[d4++] = (byte) a; s4 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s5)]; dst[d5++] = (byte) a; s5 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s6)]; dst[d6++] = (byte) a; s6 += (a >>> 8);
+      a = map16[Memory.LittleEndian.readInt16(src, s7)]; dst[d7++] = (byte) a; s7 += (a >>> 8);
+    }
+
+    int[] s = new int[] {s0, s1, s2, s3, s4, s5, s6, s7};
+    int[] d = new int[] {d0, d1, d2, d3, d4, d5, d6, d7};
+
+    // Drain leftover tails and stitch chunks together
+    for (int k = 0; k < 8; k++) {
+      int sk = s[k];
+      int dk = d[k];
+      final int ek = srcStart + end[k];
+
+      while (sk < ek) {
+        final int a = map16[Memory.LittleEndian.readInt16(src, sk)];
+        dst[dk++] = (byte) a;
+        sk += (a >>> 8);
+      }
+
+      s[k] = sk;
+      d[k] = dk;
+    }
+
+    int curDst = d[0];
+
+    for (int k = 1; k < 8; k++) {
+      int pos = s[k - 1];
+      final int cEnd = srcStart + conv[k];
+
+      while (pos < cEnd) {
+        final int a = map16[Memory.LittleEndian.readInt16(src, pos)];
+        dst[curDst++] = (byte) a;
+        pos += (a >>> 8);
+      }
+
+      final int ds = dstStart + conv[k];
+      final int len = d[k] - ds;
+      System.arraycopy(dst, ds, dst, curDst, len);
+      curDst += len;
+    }
+
+    if (s[7] != srcStart + count) {
+      dst[adjustIdx] = (byte) 1;
+      dst[curDst++] = src[s[7]];
+    }
+
+    return curDst;
+  }
 
   /**
    * Performs the inverse transformation on the input data.
@@ -369,7 +588,17 @@ public class AliasCodec implements ByteTransform {
           if (adjust > 2)
             dst[dstIdx++] = src[srcIdx++];
 
-          while (srcIdx < count) {
+          final int srcEnd2 = input.index + count - 1;
+
+          while (srcIdx < srcEnd2) {
+            final long q = (decodeMap[src[srcIdx] & 0xFF] & 0xFFFFFFFFL)
+                | ((decodeMap[src[srcIdx + 1] & 0xFF] & 0xFFFFFFFFL) << 32);
+            Memory.LittleEndian.writeLong64(dst, dstIdx, q);
+            srcIdx += 2;
+            dstIdx += 8;
+          }
+
+          if (srcIdx < input.index + count) {
             Memory.LittleEndian.writeInt32(dst, dstIdx, decodeMap[src[srcIdx++] & 0xFF]);
             dstIdx += 4;
           }
@@ -387,7 +616,19 @@ public class AliasCodec implements ByteTransform {
           if (adjust != 0)
             dst[dstIdx++] = src[srcIdx++];
 
-          while (srcIdx < count) {
+          final int srcEnd4 = input.index + count - 3;
+
+          while (srcIdx < srcEnd4) {
+            final long q = (decodeMap[src[srcIdx] & 0xFF] & 0xFFFFL)
+                | ((decodeMap[src[srcIdx + 1] & 0xFF] & 0xFFFFL) << 16)
+                | ((decodeMap[src[srcIdx + 2] & 0xFF] & 0xFFFFL) << 32)
+                | ((decodeMap[src[srcIdx + 3] & 0xFF] & 0xFFFFL) << 48);
+            Memory.LittleEndian.writeLong64(dst, dstIdx, q);
+            srcIdx += 4;
+            dstIdx += 8;
+          }
+
+          while (srcIdx < input.index + count) {
             final int val = decodeMap[src[srcIdx++] & 0xFF];
             Memory.LittleEndian.writeInt16(dst, dstIdx, val);
             dstIdx += 2;
@@ -413,10 +654,40 @@ public class AliasCodec implements ByteTransform {
       final int dstAvail = output.length - dstIdx;
 
       if (nbAliases <= (dstAvail >> 1)) {
+        // Safe to prefix-sum and write 16 bits unconditionally for each 8-symbol batch
+        final int srcEnd8 = srcEnd - 7;
+
+        while (srcIdx < srcEnd8) {
+          final int v0 = map16[src[srcIdx] & 0xFF];
+          final int v1 = map16[src[srcIdx + 1] & 0xFF];
+          final int v2 = map16[src[srcIdx + 2] & 0xFF];
+          final int v3 = map16[src[srcIdx + 3] & 0xFF];
+          final int v4 = map16[src[srcIdx + 4] & 0xFF];
+          final int v5 = map16[src[srcIdx + 5] & 0xFF];
+          final int v6 = map16[src[srcIdx + 6] & 0xFF];
+          final int v7 = map16[src[srcIdx + 7] & 0xFF];
+          final int o1 = v0 >>> 16;
+          final int o2 = o1 + (v1 >>> 16);
+          final int o3 = o2 + (v2 >>> 16);
+          final int o4 = o3 + (v3 >>> 16);
+          final int o5 = o4 + (v4 >>> 16);
+          final int o6 = o5 + (v5 >>> 16);
+          final int o7 = o6 + (v6 >>> 16);
+          Memory.LittleEndian.writeInt16(dst, dstIdx, v0);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o1, v1);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o2, v2);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o3, v3);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o4, v4);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o5, v5);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o6, v6);
+          Memory.LittleEndian.writeInt16(dst, dstIdx + o7, v7);
+          dstIdx += o7 + (v7 >>> 16);
+          srcIdx += 8;
+        }
+
         while (srcIdx < srcEnd) {
           final int val = map16[src[srcIdx++] & 0xFF];
-          dst[dstIdx] = (byte) val;
-          dst[dstIdx + 1] = (byte) (val >>> 8);
+          Memory.LittleEndian.writeInt16(dst, dstIdx, val);
           dstIdx += (val >>> 16);
         }
       } else {

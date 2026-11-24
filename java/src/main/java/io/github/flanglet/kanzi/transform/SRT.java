@@ -18,8 +18,11 @@
 
 package io.github.flanglet.kanzi.transform;
 
+import java.util.Arrays;
 import java.util.Map;
 import io.github.flanglet.kanzi.ByteTransform;
+import io.github.flanglet.kanzi.Global;
+import io.github.flanglet.kanzi.Memory;
 import io.github.flanglet.kanzi.SliceByteArray;
 
 /**
@@ -93,27 +96,22 @@ public class SRT implements ByteTransform {
     final int[] _r2s = this.r2s;
     final int[] _s2r = this.s2r;
 
-    for (int i = 0; i < 256; i++)
-      _freqs[i] = 0;
+    Arrays.fill(_freqs, 0);
+    Global.computeHistogramOrder0(src, input.index, srcEnd, _freqs, false);
 
-    // find first symbols and count occurrences
-    for (int i = input.index, b = 0; i < srcEnd;) {
-      final byte val = src[i];
-      final int c = val & 0xFF;
-
-      if (_freqs[c] == 0) {
-        _r2s[b] = c;
-        _s2r[c] = (byte) b;
-        b++;
+    // Recover the initial move-to-front order with a bounded scan.
+    int distinct = 0;
+    for (int freq : _freqs) {
+      if (freq != 0)
+        distinct++;
+    }
+    Arrays.fill(_s2r, -1);
+    for (int i = input.index, rank = 0; rank < distinct; i++) {
+      final int c = src[i] & 0xFF;
+      if (_s2r[c] < 0) {
+        _r2s[rank] = c;
+        _s2r[c] = rank++;
       }
-
-      int j = i + 1;
-
-      while ((j < count) && (src[j] == val))
-        j++;
-
-      _freqs[c] += (j - i);
-      i = j;
     }
 
     // init arrays
@@ -128,12 +126,12 @@ public class SRT implements ByteTransform {
     }
 
     final int headerSize = encodeHeader(_freqs, output.array, output.index);
-    output.index += headerSize;
+    output.index = headerSize;
     final int dstIdx = output.index;
     final byte[] dst = output.array;
 
     // encoding
-    for (int i = 0; i < count;) {
+    for (int i = input.index; i < srcEnd;) {
       final int c = src[i] & 0xFF;
       int r = _s2r[c] & 0xFF;
       int p = _buckets[c];
@@ -153,10 +151,12 @@ public class SRT implements ByteTransform {
 
       i++;
 
-      while ((i < count) && (src[i] == c)) {
-        dst[dstIdx + p] = 0;
-        p++;
-        i++;
+      if (i < srcEnd && src[i] == (byte) c) {
+        final int end = runEnd(src, i + 1, srcEnd, (byte) c);
+        final int run = end - i;
+        Arrays.fill(dst, dstIdx + p, dstIdx + p + run, (byte) 0);
+        p += run;
+        i = end;
       }
 
       _buckets[c] = p;
@@ -188,8 +188,8 @@ public class SRT implements ByteTransform {
       return false;
 
     final int[] _freqs = this.freqs;
-    final int headerSize = decodeHeader(input.array, input.index, _freqs);
-    final int count = input.length - headerSize;
+    final int headerSize = decodeHeader(input.array, input.index, input.index + input.length, _freqs);
+    final int count = input.length - (headerSize - input.index);
 
     if (headerSize < 0 || count < 0)
       return false;
@@ -210,7 +210,7 @@ public class SRT implements ByteTransform {
     if (totalFreq != count)
       return false;
 
-    input.index += headerSize;
+    input.index = headerSize;
 
     if (count > output.length - output.index)
       return false;
@@ -229,7 +229,7 @@ public class SRT implements ByteTransform {
     for (int i = 0, bucketPos = 0; i < nbSymbols; i++) {
       final int c = _symbols[i] & 0xFF;
 
-      if ((srcIdx + bucketPos < 0) || (srcIdx + bucketPos >= input.length))
+      if (bucketPos >= count)
         return false;
 
       _r2s[src[srcIdx + bucketPos] & 0xFF] = c;
@@ -242,31 +242,33 @@ public class SRT implements ByteTransform {
     final byte[] dst = output.array;
     final int dstIdx = output.index;
 
-    // decoding
-    for (int i = 0; i < count; i++) {
-      dst[dstIdx + i] = (byte) c;
+    // Decode consecutive zero ranks as a run of the current symbol.
+    for (int i = 0; i < count;) {
+      int pos = _buckets[c];
+      final int end = _bucketEnds[c];
 
-      if (_buckets[c] < _bucketEnds[c]) {
-        final int r = src[srcIdx + _buckets[c]] & 0xFF;
+      if (pos < end && src[srcIdx + pos] == 0) {
+        final int next = runEnd(src, srcIdx + pos + 1, srcIdx + end, (byte) 0) - srcIdx;
+        final int run = next - pos;
+        if (run >= count - i)
+          return false;
+
+        Arrays.fill(dst, dstIdx + i, dstIdx + i + run, (byte) c);
+        i += run;
+        _buckets[c] = next;
+        pos = next;
+      }
+
+      dst[dstIdx + i++] = (byte) c;
+      if (pos < end) {
+        final int r = src[srcIdx + pos] & 0xFF;
         _buckets[c]++;
-
-        if (r == 0)
-          continue;
-
-        for (int s = 0; s < r; s++)
-          _r2s[s] = _r2s[s + 1];
-
+        System.arraycopy(_r2s, 1, _r2s, 0, r);
         _r2s[r] = c;
         c = _r2s[0];
-      } else {
-        if (nbSymbols == 1)
-          continue;
-
+      } else if (nbSymbols > 1) {
         nbSymbols--;
-
-        for (int s = 0; s < nbSymbols; s++)
-          _r2s[s] = _r2s[s + 1];
-
+        System.arraycopy(_r2s, 1, _r2s, 0, nbSymbols);
         c = _r2s[0];
       }
     }
@@ -274,6 +276,22 @@ public class SRT implements ByteTransform {
     input.index += count;
     output.index += count;
     return true;
+  }
+
+  private static int runEnd(byte[] src, int pos, int end, byte value) {
+    final long word = (value & 0xFFL) * 0x0101010101010101L;
+    while (end - pos >= 8) {
+      final long diff = Memory.LittleEndian.readLong64(src, pos) ^ word;
+      if (diff != 0)
+        return pos + (Long.numberOfTrailingZeros(diff) >>> 3);
+
+      pos += 8;
+    }
+
+    while (pos < end && src[pos] == value)
+      pos++;
+
+    return pos;
   }
 
   /**
@@ -349,23 +367,22 @@ public class SRT implements ByteTransform {
    *
    * @param src the source byte array
    * @param srcIdx the current index in the source array
+   * @param end the exclusive end of the input slice
    * @param freqs the frequencies array
    * @return the updated index in the source array
    */
-  private static int decodeHeader(byte[] src, int srcIdx, int[] freqs) {
+  private static int decodeHeader(byte[] src, int srcIdx, int end, int[] freqs) {
     for (int i = 0; i < 256; i++) {
-      int val = src[srcIdx++] & 0xFF;
-      int res = val & 0x7F;
-      int shift = 7;
+      int res = 0;
 
-      while (val >= 128) {
-        val = src[srcIdx++] & 0xFF;
-        res |= ((val & 0x7F) << shift);
+      for (int shift = 0; ; shift += 7) {
+        if (srcIdx >= end || shift > 21)
+          return -1;
 
-        if (shift > 21)
+        final int val = src[srcIdx++] & 0xFF;
+        res |= (val & 0x7F) << shift;
+        if (val < 128)
           break;
-
-        shift += 7;
       }
 
       freqs[i] = res;
