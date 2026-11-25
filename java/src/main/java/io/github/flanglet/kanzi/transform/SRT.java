@@ -30,7 +30,7 @@ import io.github.flanglet.kanzi.SliceByteArray;
  * entropy coding.
  */
 public class SRT implements ByteTransform {
-  private static final int MAX_HEADER_SIZE = 4 * 256;
+  private static final int MAX_HEADER_SIZE = 5 * 256;
 
   private final int[] freqs;
   private final byte[] symbols;
@@ -87,7 +87,9 @@ public class SRT implements ByteTransform {
 
     final int count = input.length;
 
-    if (output.length - output.index < getMaxEncodedLength(count))
+    final int available = Math.min(output.length, output.array.length) - output.index;
+
+    if (available < (long) count + MAX_HEADER_SIZE)
       return false;
 
     final byte[] src = input.array;
@@ -376,10 +378,13 @@ public class SRT implements ByteTransform {
       int res = 0;
 
       for (int shift = 0; ; shift += 7) {
-        if (srcIdx >= end || shift > 21)
+        if (srcIdx >= end || shift > 28)
           return -1;
 
         final int val = src[srcIdx++] & 0xFF;
+        if (shift == 28 && val > (Integer.MAX_VALUE >>> 28))
+          return -1;
+
         res |= (val & 0x7F) << shift;
         if (val < 128)
           break;
@@ -399,6 +404,6 @@ public class SRT implements ByteTransform {
    */
   @Override
   public int getMaxEncodedLength(int srcLen) {
-    return srcLen + MAX_HEADER_SIZE;
+    return (int) Math.min(Integer.MAX_VALUE, (long) srcLen + MAX_HEADER_SIZE);
   }
 }

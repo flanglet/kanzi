@@ -136,7 +136,7 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
     if (Global.isReservedName(oName))
       throw new IllegalArgumentException("'" + oName + "' is a reserved name");
 
-    this.outputName = (oName.isEmpty() && STDIN.equalsIgnoreCase(iName)) ? STDOUT : oName;
+    this.outputName = (oName.isEmpty() && STDIN.equalsIgnoreCase(this.inputName)) ? STDOUT : oName;
     Integer iBlockSize = (Integer) map.remove("block");
 
     if (iBlockSize == null) {
@@ -309,19 +309,13 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
     long written = 0;
     boolean inputIsDir = false;
     String formattedOutName = this.outputName;
-    String formattedInName = this.inputName;
+    Path inputRoot = Paths.get(this.inputName);
     boolean specialOutput = NONE.equals(upperOutputName) || STDOUT.equals(upperOutputName);
 
     try {
       if (isStdIn == false) {
-        if (Files.isDirectory(Paths.get(formattedInName))) {
+        if (Files.isDirectory(inputRoot)) {
           inputIsDir = true;
-
-          if (formattedInName.endsWith(".") == true)
-            formattedInName = formattedInName.substring(0, formattedInName.length() - 1);
-
-          if (formattedInName.endsWith(File.separator) == false)
-            formattedInName += File.separator;
 
           if ((formattedOutName.isEmpty() == false) && (specialOutput == false)) {
             if (Files.isDirectory(Paths.get(formattedOutName)) == false) {
@@ -374,7 +368,7 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
           if (oName.isEmpty()) {
             oName = iName + ".knz";
           } else if ((inputIsDir == true) && (specialOutput == false)) {
-            oName = formattedOutName + iName.substring(formattedInName.length()) + ".knz";
+            oName = formattedOutName + inputRoot.relativize(Paths.get(iName)) + ".knz";
           }
         }
 
@@ -411,7 +405,7 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
           if (oName.isEmpty()) {
             oName = iName + ".knz";
           } else if ((inputIsDir == true) && (specialOutput == false)) {
-            oName = formattedOutName + iName.substring(formattedInName.length()) + ".knz";
+            oName = formattedOutName + inputRoot.relativize(Paths.get(iName)) + ".knz";
           }
 
           taskCtx.put("fileSize", fileSize);
@@ -701,12 +695,13 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
               try {
                 os = new FileOutputStream(output);
               } catch (IOException e1) {
-                if (overwrite == false)
+                File parent = output.getParentFile();
+
+                if (!overwrite || (parent == null))
                   throw e1;
 
                 try {
-                  // Attempt to create the full folder hierarchy to file
-                  Files.createDirectories(FileSystems.getDefault().getPath(outputName).getParent());
+                  Files.createDirectories(parent.toPath());
                   os = new FileOutputStream(output);
                 } catch (IOException e2) {
                   throw e1;

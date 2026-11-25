@@ -101,7 +101,10 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
     if (Global.isReservedName(oName))
       throw new IllegalArgumentException("'" + oName + "' is a reserved name");
 
-    this.outputName = (oName.isEmpty() && STDIN.equalsIgnoreCase(iName)) ? STDOUT : oName;
+    if ((File.separatorChar == '/') && "/dev/stdout".equals(oName))
+      oName = STDOUT;
+
+    this.outputName = (oName.isEmpty() && STDIN.equalsIgnoreCase(this.inputName)) ? STDOUT : oName;
     this.verbosity = (Integer) map.remove("verbose");
     this.from = (map.containsKey("from") ? (Integer) map.remove("from") : -1);
     this.to = (map.containsKey("to") ? (Integer) map.remove("to") : -1);
@@ -243,18 +246,12 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
     try {
       boolean inputIsDir = false;
       String formattedOutName = this.outputName;
-      String formattedInName = this.inputName;
+      Path inputRoot = Paths.get(this.inputName);
       boolean specialOutput = NONE.equals(upperOutputName) || STDOUT.equals(upperOutputName);
 
       if (isStdIn == false) {
-        if (Files.isDirectory(Paths.get(this.inputName))) {
+        if (Files.isDirectory(inputRoot)) {
           inputIsDir = true;
-
-          if (formattedInName.endsWith(".") == true)
-            formattedInName = formattedInName.substring(0, formattedInName.length() - 1);
-
-          if (formattedInName.endsWith(File.separator) == false)
-            formattedInName += File.separator;
 
           if ((formattedOutName.isEmpty() == false) && (specialOutput == false)) {
             if (Files.isDirectory(Paths.get(formattedOutName)) == false) {
@@ -312,7 +309,7 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
           if (oName.isEmpty()) {
             oName = tmpName;
           } else if ((inputIsDir == true) && (specialOutput == false)) {
-            oName = formattedOutName + tmpName.substring(formattedInName.length() + 1);
+            oName = formattedOutName + inputRoot.relativize(Paths.get(tmpName));
           }
         }
 
@@ -345,8 +342,8 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
 
           if (oName.isEmpty()) {
             oName = tmpName;
-          } else if ((inputIsDir == true) && (NONE.equalsIgnoreCase(oName) == false)) {
-            oName = formattedOutName + tmpName.substring(formattedInName.length());
+          } else if ((inputIsDir == true) && (specialOutput == false)) {
+            oName = formattedOutName + inputRoot.relativize(Paths.get(tmpName));
           }
 
           taskCtx.put("fileSize", fileSize);
@@ -531,22 +528,12 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
         notifyListeners(array, evt);
       }
 
-      boolean checkOutputSize;
-
-      if (System.getProperty("os.name").toLowerCase().contains("windows")) {
-        checkOutputSize = !outputName.equalsIgnoreCase("NUL");
-      } else {
-        checkOutputSize = !outputName.equalsIgnoreCase("/DEV/NULL");
-      }
-
       File output = null;
 
       if (NONE.equalsIgnoreCase(outputName)) {
         this.os = new NullOutputStream();
-        checkOutputSize = false;
       } else if (STDOUT.equalsIgnoreCase(outputName)) {
         this.os = System.out;
-        checkOutputSize = false;
       } else {
         try {
           output = new File(outputName);
@@ -598,12 +585,13 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
               try {
                 this.os = new FileOutputStream(output);
               } catch (IOException e1) {
-                if (overwrite == false)
+                File parent = output.getParentFile();
+
+                if (!overwrite || (parent == null))
                   throw e1;
 
                 try {
-                  // Attempt to create the full folder hierarchy to file
-                  Files.createDirectories(FileSystems.getDefault().getPath(outputName).getParent());
+                  Files.createDirectories(parent.toPath());
                   this.os = new FileOutputStream(output);
                 } catch (IOException e2) {
                   throw e1;
@@ -647,7 +635,7 @@ public class BlockDecompressor implements Runnable, Callable<Integer> {
 
         // If the whole input stream has been decoded and the original data size is present,
         // check that the output size matches the original data size.
-        if ((checkOutputSize == true) && (this.ctx.containsKey("to") == false)
+        if ((this.ctx.containsKey("to") == false)
             && (this.ctx.containsKey("from") == false)) {
           final long outputSize = (Long) this.ctx.getOrDefault("outputSize", 0L);
 
