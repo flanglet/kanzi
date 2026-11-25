@@ -78,7 +78,9 @@ package io.github.flanglet.kanzi.entropy;
     this.data[this.index] += ((g - this.data[this.index]) >> this.rate);
     this.data[this.index + 1] += ((g - this.data[this.index + 1]) >> this.rate);
 
-    // Find index: 65*ctx + quantized prediction in [0..64]
+    pr = Math.min(Math.max(pr, 0), 4095);
+
+    // Find index: 65*ctx + quantized prediction in [0..63]
     this.index = (pr >> 6) + (ctx << 6) + ctx;
 
     // Return interpolated probability. The table index advances every 64

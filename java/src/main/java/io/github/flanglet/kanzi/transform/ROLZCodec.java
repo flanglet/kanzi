@@ -794,6 +794,7 @@ public class ROLZCodec implements ByteTransform {
 
         final int endChunk = Math.min(startChunk + sizeChunk, dstEnd);
         sizeChunk = endChunk - startChunk;
+        final int firstLitLen = Math.min(sizeChunk, 8);
         int dstIdx = output.index;
         boolean onlyLiterals = false;
         int litLenDecoded = 0;
@@ -810,7 +811,6 @@ public class ROLZCodec implements ByteTransform {
           tkLen = (int) ibs.readBits(32);
           mLenLen = (int) ibs.readBits(32);
           mIdxLen = (int) ibs.readBits(32);
-          final int firstLitLen = Math.min(sizeChunk, 8);
 
           if ((litLen < 0) || (tkLen < 0) || (mLenLen < 0) || (mIdxLen < 0)) {
             input.index = srcIdx;
@@ -865,7 +865,7 @@ public class ROLZCodec implements ByteTransform {
         for (int i = 0; i < this.matches.length; i++)
           this.matches[i] = 0;
 
-        final int n = (bsVersion < 3) ? 2 : Math.min(dstEnd - dstIdx, 8);
+        final int n = (bsVersion < 3) ? 2 : firstLitLen;
 
         for (int j = 0; j < n; j++)
           dst[dstIdx++] = litBuf.array[litBuf.index++];
@@ -929,7 +929,7 @@ public class ROLZCodec implements ByteTransform {
           }
 
           // Sanity check
-          if (dstIdx + matchLen + mm > dstEnd) {
+          if (matchLen > endChunk - dstIdx - mm) {
             output.index = dstIdx;
             input.index = srcIdx;
             return false;
