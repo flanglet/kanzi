@@ -118,7 +118,7 @@ public class AliasCodec implements ByteTransform {
 
     // Find missing 1-byte symbols
     int[] freqs0 = new int[256];
-    Global.computeHistogramOrder0(src, srcIdx, count, freqs0, false);
+    Global.computeHistogramOrder0(src, srcIdx, srcIdx + count, freqs0, false);
     int n0 = 0;
     int[] absent = new int[256];
     int[] present = new int[256];
