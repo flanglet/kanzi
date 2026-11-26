@@ -611,8 +611,8 @@ public class ANSRangeDecoder implements EntropyDecoder {
 
       // Infer first frequency
       if (scale <= sum) {
-        throw new BitStreamException("Invalid bitstream: incorrect frequency " + f[alphabet[0]]
-            + " for symbol '" + alphabet[0] + "' in ANS range decoder",
+        throw new BitStreamException("Invalid bitstream: ANS frequency sum " + sum
+            + " must be less than scale " + scale + " in context " + k,
             BitStreamException.INVALID_STREAM);
       }
 

@@ -363,7 +363,7 @@ public class ANSRangeEncoder implements EntropyEncoder {
         st2 = encodeSymbol(idx, st2, symb[block[i - 2] & 0xFF]);
         st3 = encodeSymbol(idx, st3, symb[block[i - 3] & 0xFF]);
       }
-    } else { // order 1
+    } else if (end4 != start) { // Order 1 with at least one symbol per lane.
       final int quarter = (end4 - start) >> 2;
       int i0 = start + 1 * quarter - 2;
       int i1 = start + 2 * quarter - 2;
