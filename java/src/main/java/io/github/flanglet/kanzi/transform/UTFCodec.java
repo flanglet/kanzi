@@ -18,6 +18,7 @@
 
 package io.github.flanglet.kanzi.transform;
 
+import java.util.Arrays;
 import java.util.Map;
 import io.github.flanglet.kanzi.ArrayComparator;
 import io.github.flanglet.kanzi.ByteTransform;
@@ -43,8 +44,22 @@ public class UTFCodec implements ByteTransform {
 
   private static final int MIN_BLOCK_SIZE = 1024;
 
+  private static final byte[] UTF_MIN_B1 = { (byte) 0xA0, (byte) 0x80, (byte) 0x80,
+      (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80,
+      (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80,
+      (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x90, (byte) 0x80,
+      (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0xFF, (byte) 0xFF,
+      (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF,
+      (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF };
+  private static final byte[] UTF_SPAN_B1 = { 0x1F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F,
+      0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x3F, 0x1F, 0x3F, 0x3F, 0x2F,
+      0x3F, 0x3F, 0x3F, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+  private static final long HIGH_BIT_MASK = 0x8080808080808080L;
+
   private final Map<String, Object> ctx;
   private final boolean isBsVersion3;
+  private int[] aliasMap;
+  private int[] tokens;
 
 
   public UTFCodec() {
@@ -71,152 +86,204 @@ public class UTFCodec implements ByteTransform {
 
     if ((input.index < 0) || (output.index < 0) || (input.length < 0)
         || ((long) input.index + input.length > input.array.length)
-        || (output.index > output.array.length))
+        || (output.index > output.length) || (output.length > output.array.length))
       return false;
 
-    if (input.length < MIN_BLOCK_SIZE)
+    final int count = input.length;
+    if (count < MIN_BLOCK_SIZE)
       return false;
 
     if (input.array == output.array)
       return false;
-
-    final int count = input.length;
 
     if (output.length - output.index < this.getMaxEncodedLength(count))
       return false;
 
     final byte[] src = input.array;
     final byte[] dst = output.array;
-    int srcIdx = input.index;
+    final int srcBase = input.index;
+    final int dstBase = output.index;
+    final int srcLimit = srcBase + count;
     boolean mustValidate = true;
 
     if (this.ctx != null) {
-      Global.DataType dt =
-          (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
-
+      Global.DataType dt = (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
       if ((dt != Global.DataType.UNDEFINED) && (dt != Global.DataType.UTF8))
         return false;
-
       mustValidate = dt != Global.DataType.UTF8;
     }
 
-    final int srcEnd = input.index + count - 4;
     int start = 0;
-
-    if (((src[srcIdx + start] & 0xFF) == 0xEF) && ((src[srcIdx + start + 1] & 0xFF) == 0xBB)
-        && ((src[srcIdx + start + 2] & 0xFF) == 0xBF)) {
-      // Byte Order Mark (BOM) 0xEFBBBF
+    if (((src[srcBase] & 0xFF) == 0xEF) && ((src[srcBase + 1] & 0xFF) == 0xBB)
+        && ((src[srcBase + 2] & 0xFF) == 0xBF)) {
       start = 3;
     } else {
-      // First (possibly) invalid symbols (due to block truncation)
-      while ((start < 4) && (LEN_SEQ[src[srcIdx + start] & 0xFF] == 0))
+      while ((start < 3) && ((src[srcBase + start] & 0xC0) == 0x80))
         start++;
     }
 
-    if ((mustValidate == true) && (validate(src, srcIdx + start, srcEnd - start)) == false)
+    final int srcEnd = srcLimit - 4;
+    if (mustValidate && (countHighBitBytes(src, srcBase + start, srcEnd)
+        < ((count - start - 4) / 8)))
       return false;
 
-    if (this.ctx != null)
-      this.ctx.put("dataType", Global.DataType.UTF8);
+    if (this.aliasMap == null)
+      this.aliasMap = new int[1 << 22];
+    if ((this.tokens == null) || (this.tokens.length < count))
+      this.tokens = new int[count];
 
-    // 1-3 bit size + (7 or 11 or 16 or 21) bit payload
-    // 3 MSBs indicate symbol size (limit map size to 22 bits)
-    // 000 -> 7 bits
-    // 001 -> 11 bits
-    // 010 -> 16 bits
-    // 1xx -> 21 bits
-    int[] aliasMap = new int[1 << 22];
-    SymbolData[] symb = new SymbolData[32768];
-    int[] ranks = new int[32768];
-    int n = 0;
-    boolean res = true;
-    int[] val = new int[1];
+    final int[] map = this.aliasMap;
+    final int[] tokenBuffer = this.tokens;
+    final int[] mbKeys = new int[32767];
+    int keyCount = 0;
+    final int[] asciiFreq = new int[128];
 
-    for (int i = srcIdx + start; i < srcEnd;) {
-      final int s = pack(src, i, val);
-      res = s != 0;
+    try {
+      int tokenCount = 0;
+      int contBytes = 0;
+      int i = srcBase + start;
 
-      // Validation of longer sequences
-      // Third byte in [0x80..0xBF]
-      res &= ((s != 3) || (((src[i + 2] & 0xFF) >= 0x80) && ((src[i + 2] & 0xFF) <= 0xBF)));
-      // Combine third and fourth bytes
-      int val2 = ((src[i + 2] & 0xFF) << 8) | (src[i + 3] & 0xFF);
-      // Third and fourth bytes in [0x80..0xBF]
-      res &= ((s != 4) || ((val2 & 0xC0C0) == 0x8080));
+      // Validate sequences, count frequencies, and record packed tokens.
+      while (i < srcEnd) {
+        int b0 = src[i] & 0xFF;
+        if (b0 < 0x80) {
+          if ((i + 8 <= srcEnd) && ((LittleEndian.readLong64(src, i) & HIGH_BIT_MASK) == 0)) {
+            for (int k = 0; k < 8; k++) {
+              int c = src[i + k] & 0xFF;
+              asciiFreq[c]++;
+              tokenBuffer[tokenCount++] = c;
+            }
+            i += 8;
+            continue;
+          }
+          asciiFreq[b0]++;
+          tokenBuffer[tokenCount++] = b0;
+          i++;
+          continue;
+        }
 
-      if (aliasMap[val[0]] == 0) {
-        ranks[n] = n;
-        SymbolData sb = new SymbolData();
-        sb.sym = val[0];
-        symb[n] = sb;
-        n++;
-        res &= (n < 32768);
+        int val;
+        int size;
+        if (b0 < 0xE0) {
+          int b1 = src[i + 1] & 0xFF;
+          if ((b0 < 0xC2) || ((b1 & 0xC0) != 0x80))
+            return false;
+          val = (1 << 19) | (b0 << 8) | b1;
+          size = 2;
+          contBytes++;
+        } else if (b0 < 0xF0) {
+          int b1 = src[i + 1] & 0xFF;
+          int b2 = src[i + 2] & 0xFF;
+          int slot = b0 & 0x1F;
+          int minB1 = UTF_MIN_B1[slot] & 0xFF;
+          int spanB1 = UTF_SPAN_B1[slot] & 0xFF;
+          if ((b1 < minB1) || (b1 - minB1 > spanB1) || ((b2 & 0xC0) != 0x80))
+            return false;
+          val = (2 << 19) | ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+          size = 3;
+          contBytes += 2;
+        } else {
+          if (b0 > 0xF4)
+            return false;
+          int b1 = src[i + 1] & 0xFF;
+          int b2 = src[i + 2] & 0xFF;
+          int b3 = src[i + 3] & 0xFF;
+          int slot = b0 & 0x1F;
+          int minB1 = UTF_MIN_B1[slot] & 0xFF;
+          int spanB1 = UTF_SPAN_B1[slot] & 0xFF;
+          if ((b1 < minB1) || (b1 - minB1 > spanB1) || ((b2 & 0xC0) != 0x80)
+              || ((b3 & 0xC0) != 0x80))
+            return false;
+          val = (4 << 19) | ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12)
+              | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+          size = 4;
+          contBytes += 3;
+        }
+
+        if (map[val] == 0) {
+          if (keyCount >= mbKeys.length)
+            return false;
+          mbKeys[keyCount++] = val;
+        }
+        map[val]++;
+        tokenBuffer[tokenCount++] = val;
+        i += size;
       }
 
-      if (res == false)
-        break;
+      if (mustValidate && (contBytes < ((count - start - 4) / 8)))
+        return false;
 
-      aliasMap[val[0]]++;
-      i += s;
+      int asciiCount = 0;
+      for (int freq : asciiFreq) {
+        if (freq != 0)
+          asciiCount++;
+      }
+      final int n = asciiCount + keyCount;
+      final int maxTarget = count - (count / 10);
+      if ((n == 0) || (n >= 32768))
+        return false;
+
+      if (this.ctx != null)
+        this.ctx.put("dataType", Global.DataType.UTF8);
+
+      if ((3 * n + 6) >= maxTarget)
+        return false;
+
+      final long[] items = new long[n];
+      int itemCount = 0;
+      for (int c = 0; c < 128; c++) {
+        int freq = asciiFreq[c];
+        if (freq != 0)
+          items[itemCount++] = ((long) freq << 24) | c;
+      }
+      for (int k = 0; k < keyCount; k++) {
+        int val = mbKeys[k];
+        items[itemCount++] = ((long) map[val] << 24) | (val & 0xFFFFFFL);
+      }
+      Arrays.sort(items);
+
+      int dstPos = 2;
+      dst[dstBase + dstPos++] = (byte) (n >>> 8);
+      dst[dstBase + dstPos++] = (byte) n;
+      int estimate = dstPos + (3 * n) + start + 1;
+      for (int rank = 0; rank < n; rank++) {
+        long item = items[n - 1 - rank];
+        int freq = (int) (item >>> 24);
+        int sym = (int) (item & 0xFFFFFFL);
+        estimate += (rank < 128) ? freq : 2 * freq;
+        map[sym] = (rank < 128) ? rank
+            : (0x10080 | ((rank << 1) & 0xFF00) | (rank & 0x7F));
+        dst[dstBase + dstPos] = (byte) (sym >>> 16);
+        dst[dstBase + dstPos + 1] = (byte) (sym >>> 8);
+        dst[dstBase + dstPos + 2] = (byte) sym;
+        dstPos += 3;
+      }
+      if (estimate >= maxTarget)
+        return false;
+
+      System.arraycopy(src, srcBase, dst, dstBase + dstPos, start);
+      dstPos += start;
+      for (int k = 0; k < tokenCount; k++) {
+        int alias = map[tokenBuffer[k]];
+        dst[dstBase + dstPos++] = (byte) alias;
+        if ((alias >>> 16) != 0)
+          dst[dstBase + dstPos++] = (byte) (alias >>> 8);
+      }
+
+      int srcIdx = i;
+      dst[dstBase] = (byte) start;
+      dst[dstBase + 1] = (byte) (srcIdx - srcEnd);
+      while (srcIdx < srcLimit)
+        dst[dstBase + dstPos++] = src[srcIdx++];
+
+      input.index = srcIdx;
+      output.index = dstBase + dstPos;
+      return dstPos < maxTarget;
+    } finally {
+      Arrays.fill(map, 0, 128, 0);
+      for (int k = 0; k < keyCount; k++)
+        map[mbKeys[k]] = 0;
     }
-
-    final int maxTarget = count - (count / 10);
-
-    if ((res == false) || (n == 0) || ((3 * n + 6) >= maxTarget))
-      return false;
-
-    for (int i = 0; i < n; i++)
-      symb[i].freq = aliasMap[symb[i].sym];
-
-    // Sort ranks by increasing frequencies
-    new QuickSort(new SymbolComparator(symb)).sort(ranks, 0, n);
-    int dstIdx = output.index + 2;
-
-    // Emit map length then map data
-    dst[dstIdx++] = (byte) (n >> 8);
-    dst[dstIdx++] = (byte) n;
-
-    int estimate = dstIdx + 6;
-
-    for (int i = 0; i < n; i++) {
-      final int r = ranks[n - 1 - i];
-      final int s = symb[r].sym;
-      dst[dstIdx] = (byte) (s >> 16);
-      dst[dstIdx + 1] = (byte) (s >> 8);
-      dst[dstIdx + 2] = (byte) s;
-      dstIdx += 3;
-      estimate += ((i < 128) ? symb[r].freq : 2 * symb[r].freq);
-      aliasMap[s] = (i < 128) ? i : 0x10080 | ((i << 1) & 0xFF00) | (i & 0x7F);
-    }
-
-    if (estimate >= maxTarget)
-      return false;
-
-    // Emit first (possibly) invalid symbols (due to block truncation)
-    for (int i = 0; i < start; i++)
-      dst[dstIdx++] = src[srcIdx + i];
-
-    srcIdx += start;
-
-    // Emit aliases
-    while (srcIdx < srcEnd) {
-      srcIdx += pack(src, srcIdx, val);
-      final int alias = aliasMap[val[0]];
-      dst[dstIdx++] = (byte) (alias);
-      dst[dstIdx] = (byte) (alias >>> 8);
-      dstIdx += (alias >>> 16);
-    }
-
-    dst[output.index] = (byte) start;
-    dst[output.index + 1] = (byte) (srcIdx - srcEnd);
-
-    // Emit last (possibly) invalid symbols (due to block truncation)
-    while (srcIdx < srcEnd + 4)
-      dst[dstIdx++] = src[srcIdx++];
-
-    input.index = srcIdx;
-    output.index = dstIdx;
-    return dstIdx < maxTarget;
   }
 
 
@@ -227,150 +294,223 @@ public class UTFCodec implements ByteTransform {
 
     if ((input.index < 0) || (output.index < 0) || (input.length < 0)
         || ((long) input.index + input.length > input.array.length)
-        || (output.index > output.array.length))
+        || (output.index > output.length) || (output.length > output.array.length))
       return false;
-
     if (input.length < 4)
       return false;
-
     if (input.array == output.array)
       return false;
 
     final int count = input.length;
     final byte[] src = input.array;
     final byte[] dst = output.array;
-    int srcIdx = input.index;
-    int dstIdx = output.index;
-    final int start = src[srcIdx] & 0x03;
-    final int adjust = src[srcIdx + 1] & 0x03; // adjust end of regular processing
-    final int n = ((src[srcIdx + 2] & 0xFF) << 8) + (src[srcIdx + 3] & 0xFF);
-    final int srcEnd = input.index + count - 4 + adjust;
-    final int dstEnd = output.length - 4;
+    final int srcBase = input.index;
+    final int srcLimit = srcBase + count;
+    final int dstBase = output.index;
+    final int dstCap = output.length - dstBase;
+    final int start = src[srcBase] & 0x03;
+    final int adjust = src[srcBase + 1] & 0x03;
+    final int n = ((src[srcBase + 2] & 0xFF) << 8) | (src[srcBase + 3] & 0xFF);
 
-    // Protect against invalid map size value
-    if ((n == 0) || (n >= 32768) || (3 * n >= count))
+    if ((n == 0) || (n >= 32768) || (3 * n > count - 4))
       return false;
 
-    // Fill map with invalid value
-    UTFSymbol[] m = new UTFSymbol[32768];
-    srcIdx += 4;
-
-    // Build inverse mapping
+    final UTFSymbol[] m = new UTFSymbol[32768];
+    int srcIdx = srcBase + 4;
+    int maxLen = 1;
     for (int i = 0; i < n; i++) {
-      m[i] = new UTFSymbol();
-      final int s =
-          ((src[srcIdx] & 0xFF) << 16) | ((src[srcIdx + 1] & 0xFF) << 8) | (src[srcIdx + 2] & 0xFF);
-      final int sl = (isBsVersion3 == true) ? unpackV0(s, m[i]) : unpackV1(s, m[i]);
-
-      if (sl == 0)
+      UTFSymbol symbol = new UTFSymbol();
+      m[i] = symbol;
+      int packed = ((src[srcIdx] & 0xFF) << 16) | ((src[srcIdx + 1] & 0xFF) << 8)
+          | (src[srcIdx + 2] & 0xFF);
+      int size = this.isBsVersion3 ? unpackV0(packed, symbol) : unpackV1(packed, symbol);
+      if (size == 0)
         return false;
-
-      m[i].length = sl;
+      symbol.length = size;
+      maxLen = Math.max(maxLen, size);
       srcIdx += 3;
     }
 
-    boolean res = true;
-
-    if (dstEnd < 0)
+    final int srcEnd = srcLimit - 4 + adjust;
+    if (dstCap < 4)
+      return false;
+    if ((srcEnd > srcLimit) || (srcIdx + start > srcEnd) || (start > dstCap))
       return false;
 
-    for (int i = 0; i < start; i++)
-      dst[dstIdx++] = src[srcIdx++];
+    int dstPos = 0;
+    System.arraycopy(src, srcIdx, dst, dstBase + dstPos, start);
+    srcIdx += start;
+    dstPos += start;
 
-    // Emit data
     if (n <= 128) {
-      // All valid aliases fit in one byte.
-      while (srcIdx < srcEnd) {
-        final int alias = src[srcIdx++] & 0xFF;
-
-        if (alias >= n)
-          return false;
-
-        final UTFSymbol s = m[alias];
-
-        // The symbol length controls the logical output advance, but the
-        // decoder always writes four bytes from the packed symbol value.
-        if (dstIdx + 4 > output.length)
-          return false;
-
-        LittleEndian.writeInt32(dst, dstIdx, s.value);
-        dstIdx += s.length;
+      while ((srcIdx < srcEnd) && (dstCap - dstPos >= 4)) {
+        int safeSteps = Math.min(srcEnd - srcIdx, (dstCap - dstPos - 4) / maxLen);
+        if (safeSteps < 4)
+          break;
+        int batchEnd = srcIdx + (safeSteps & ~3);
+        while (srcIdx < batchEnd) {
+          int a0 = src[srcIdx] & 0xFF;
+          int a1 = src[srcIdx + 1] & 0xFF;
+          int a2 = src[srcIdx + 2] & 0xFF;
+          int a3 = src[srcIdx + 3] & 0xFF;
+          srcIdx += 4;
+          if (Math.max(Math.max(a0, a1), Math.max(a2, a3)) >= n)
+            return false;
+          UTFSymbol s0 = m[a0];
+          UTFSymbol s1 = m[a1];
+          UTFSymbol s2 = m[a2];
+          UTFSymbol s3 = m[a3];
+          writeSymbol(dst, dstBase + dstPos, s0.value, 4);
+          dstPos += s0.length;
+          writeSymbol(dst, dstBase + dstPos, s1.value, 4);
+          dstPos += s1.length;
+          writeSymbol(dst, dstBase + dstPos, s2.value, 4);
+          dstPos += s2.length;
+          writeSymbol(dst, dstBase + dstPos, s3.value, 4);
+          dstPos += s3.length;
+        }
       }
-    }
-    else {
-      // Decode the next alias and load its value before storing the current
-      // one. This allows independent dictionary lookups to overlap.
       while (srcIdx < srcEnd) {
         int alias = src[srcIdx++] & 0xFF;
-
+        if (alias >= n)
+          return false;
+        UTFSymbol symbol = m[alias];
+        int length = symbol.length;
+        if (dstPos + 4 <= dstCap)
+          writeSymbol(dst, dstBase + dstPos, symbol.value, 4);
+        else if (dstPos + length <= dstCap)
+          writeSymbol(dst, dstBase + dstPos, symbol.value, length);
+        else
+          return false;
+        dstPos += length;
+      }
+    } else {
+      final int pairStride = 2 * maxLen;
+      while ((srcEnd - srcIdx >= 4) && (dstCap - dstPos >= 4)) {
+        int safePairs = Math.min((srcEnd - srcIdx) >>> 2,
+            (dstCap - dstPos - 4) / pairStride);
+        if (safePairs == 0)
+          break;
+        for (int p = 0; p < safePairs; p++) {
+          int w4 = LittleEndian.readInt32(src, srcIdx);
+          if ((p + 1 < safePairs) && ((w4 & 0x80808080) == 0)) {
+            UTFSymbol s0 = m[src[srcIdx] & 0xFF];
+            UTFSymbol s1 = m[src[srcIdx + 1] & 0xFF];
+            UTFSymbol s2 = m[src[srcIdx + 2] & 0xFF];
+            UTFSymbol s3 = m[src[srcIdx + 3] & 0xFF];
+            srcIdx += 4;
+            writeSymbol(dst, dstBase + dstPos, s0.value, 4);
+            dstPos += s0.length;
+            writeSymbol(dst, dstBase + dstPos, s1.value, 4);
+            dstPos += s1.length;
+            writeSymbol(dst, dstBase + dstPos, s2.value, 4);
+            dstPos += s2.length;
+            writeSymbol(dst, dstBase + dstPos, s3.value, 4);
+            dstPos += s3.length;
+            p++;
+            continue;
+          }
+          for (int k = 0; k < 2; k++) {
+            int alias = src[srcIdx++] & 0xFF;
+            if (alias >= 128) {
+              if (srcIdx >= srcEnd)
+                return false;
+              alias = ((src[srcIdx++] & 0xFF) << 7) | (alias & 0x7F);
+            }
+            if (alias >= n)
+              return false;
+            UTFSymbol symbol = m[alias];
+            writeSymbol(dst, dstBase + dstPos, symbol.value, 4);
+            dstPos += symbol.length;
+          }
+        }
+      }
+      while (srcIdx < srcEnd) {
+        int alias = src[srcIdx++] & 0xFF;
         if (alias >= 128) {
           if (srcIdx >= srcEnd)
             return false;
-
-          alias = ((src[srcIdx++] & 0xFF) << 7) + (alias & 0x7F);
+          alias = ((src[srcIdx++] & 0xFF) << 7) | (alias & 0x7F);
         }
-
         if (alias >= n)
           return false;
-
-        final UTFSymbol s0 = m[alias];
-        final int val0 = s0.value;
-        final int len0 = s0.length;
-
+        UTFSymbol s0 = m[alias];
+        int len0 = s0.length;
         if (srcIdx >= srcEnd) {
-          if (dstIdx + 4 > output.length)
+          if (dstPos + 4 <= dstCap)
+            writeSymbol(dst, dstBase + dstPos, s0.value, 4);
+          else if (dstPos + len0 <= dstCap)
+            writeSymbol(dst, dstBase + dstPos, s0.value, len0);
+          else
             return false;
-
-          LittleEndian.writeInt32(dst, dstIdx, val0);
-          dstIdx += len0;
+          dstPos += len0;
           break;
         }
-
         alias = src[srcIdx++] & 0xFF;
-
         if (alias >= 128) {
           if (srcIdx >= srcEnd)
             return false;
-
-          alias = ((src[srcIdx++] & 0xFF) << 7) + (alias & 0x7F);
+          alias = ((src[srcIdx++] & 0xFF) << 7) | (alias & 0x7F);
         }
-
         if (alias >= n)
           return false;
-
-        final UTFSymbol s1 = m[alias];
-        final int val1 = s1.value;
-        final int len1 = s1.length;
-        final int needed = len0 + len1 + 4;
-
-        if (output.length - dstIdx < needed)
-          return false;
-
-        LittleEndian.writeInt32(dst, dstIdx, val0);
-        dstIdx += len0;
-        LittleEndian.writeInt32(dst, dstIdx, val1);
-        dstIdx += len1;
+        UTFSymbol s1 = m[alias];
+        int len1 = s1.length;
+        if (dstCap - dstPos >= len0 + len1 + 4) {
+          writeSymbol(dst, dstBase + dstPos, s0.value, 4);
+          dstPos += len0;
+          writeSymbol(dst, dstBase + dstPos, s1.value, 4);
+          dstPos += len1;
+        } else {
+          if (dstCap - dstPos < len0 + len1)
+            return false;
+          writeSymbol(dst, dstBase + dstPos, s0.value, len0);
+          dstPos += len0;
+          writeSymbol(dst, dstBase + dstPos, s1.value, len1);
+          dstPos += len1;
+        }
       }
     }
 
-    if (res == true) {
-      if ((srcIdx < srcEnd) || (dstIdx >= dstEnd - count + srcEnd)) {
-        res = false;
-      } else {
-        for (int i = srcEnd; i < count; i++)
-          dst[dstIdx++] = src[srcIdx++];
-      }
-    }
-
+    if (srcIdx != srcEnd)
+      return false;
+    int tail = 4 - adjust;
+    if ((srcIdx + tail > srcLimit) || (dstPos + tail > dstCap))
+      return false;
+    System.arraycopy(src, srcIdx, dst, dstBase + dstPos, tail);
+    srcIdx += tail;
+    dstPos += tail;
     input.index = srcIdx;
-    output.index = dstIdx;
-    return res;
+    output.index = dstBase + dstPos;
+    return srcIdx == srcLimit;
   }
 
 
   @Override
   public int getMaxEncodedLength(int srcLength) {
-    return srcLength + 8192;
+    return (srcLength > Integer.MAX_VALUE - 8192) ? Integer.MAX_VALUE : srcLength + 8192;
+  }
+
+
+  private static long countHighBitBytes(byte[] src, int start, int end) {
+    long count = 0;
+    int i = start;
+    while (i + 8 <= end) {
+      count += Long.bitCount(LittleEndian.readLong64(src, i) & HIGH_BIT_MASK);
+      i += 8;
+    }
+    while (i < end) {
+      if ((src[i] & 0x80) != 0)
+        count++;
+      i++;
+    }
+    return count;
+  }
+
+
+  private static void writeSymbol(byte[] dst, int offset, int value, int length) {
+    for (int i = 0; i < length; i++)
+      dst[offset + i] = (byte) (value >>> (i << 3));
   }
 
 
