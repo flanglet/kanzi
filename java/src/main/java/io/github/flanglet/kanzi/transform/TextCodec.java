@@ -39,7 +39,7 @@ public final class TextCodec implements ByteTransform {
   private static final int MAX_WORD_LENGTH = 31;
   private static final int MIN_BLOCK_SIZE = 1024;
   private static final int MAX_BLOCK_SIZE = 1 << 30; // 1 GB
-  private static final int LOG_HASHES_SIZE = 24; // 16 MB
+  private static final int LOG_HASHES_SIZE = 13; // 32 KB
   public static final byte LF = 0x0A;
   public static final byte CR = 0x0D;
   public static final byte ESCAPE_TOKEN1 = 0x0F; // dictionary word preceded by space symbol
@@ -507,6 +507,9 @@ public final class TextCodec implements ByteTransform {
     if (src.array == dst.array)
       return false;
 
+    if (dst.length - dst.index < this.getMaxEncodedLength(src.length))
+      return false;
+
     final int dstIdx = dst.index;
     final boolean res = this.delegate.forward(src, dst);
 
@@ -575,16 +578,17 @@ public final class TextCodec implements ByteTransform {
 
 
     public TextCodec1(Map<String, Object> ctx) {
-      int log = 13;
+      int log = LOG_HASHES_SIZE;
 
       if (ctx != null) {
         // Actual block size
-        final int blockSize = (Integer) ctx.getOrDefault("blockSize", 4 * 1024 * 1024);
+        final int blockSize = (Integer) ctx.getOrDefault("blockSize", 0);
 
         if (blockSize >= 8)
-          log = Math.max(Math.min(Global.log2(blockSize / 8), 26), 13);
+          log = Math.max(Math.min(Global.log2(blockSize / 8), 26), LOG_HASHES_SIZE);
 
-        boolean extraPerf = "TPAQX".equals(ctx.getOrDefault("entropy", ""));
+        final String entropyType = String.valueOf(ctx.getOrDefault("entropy", ""));
+        final boolean extraPerf = "TPAQX".equalsIgnoreCase(entropyType);
         log += (extraPerf == true) ? 1 : 0;
       }
 
@@ -808,8 +812,11 @@ public final class TextCodec implements ByteTransform {
         res &= (srcIdx == srcEnd);
       }
 
-      output.index = dstIdx;
-      input.index = srcIdx;
+      if (res == true) {
+        output.index = dstIdx;
+        input.index = srcIdx;
+      }
+
       return res;
     }
 
@@ -818,14 +825,18 @@ public final class TextCodec implements ByteTransform {
       if (this.dictSize >= MAX_DICT_SIZE)
         return false;
 
-      DictEntry[] newDict = new DictEntry[this.dictSize * 2];
-      System.arraycopy(this.dictList, 0, newDict, 0, this.dictSize);
+      final int newDictSize = this.dictSize << 1;
 
-      for (int i = this.dictSize; i < this.dictSize * 2; i++)
-        newDict[i] = new DictEntry(null, -1, 0, i, 0);
+      if (this.dictList.length < newDictSize) {
+        DictEntry[] newDict = new DictEntry[newDictSize];
+        System.arraycopy(this.dictList, 0, newDict, 0, this.dictSize);
+        this.dictList = newDict;
+      }
 
-      this.dictList = newDict;
-      this.dictSize <<= 1;
+      for (int i = this.dictSize; i < newDictSize; i++)
+        this.dictList[i] = new DictEntry(null, -1, 0, i, 0);
+
+      this.dictSize = newDictSize;
       return true;
     }
 
@@ -896,7 +907,7 @@ public final class TextCodec implements ByteTransform {
           || (output.index > output.array.length))
         return false;
 
-      this.reset(output.length);
+      this.reset(output.length - output.index);
       final int count = input.length;
       final byte[] src = input.array;
       final byte[] dst = output.array;
@@ -908,6 +919,7 @@ public final class TextCodec implements ByteTransform {
       final int dstEnd = dst.length;
       int delimAnchor = isText(src[srcIdx]) ? srcIdx - 1 : srcIdx; // previous delimiter
       int words = this.staticDictSize;
+      int maxWords = this.staticDictSize;
       boolean wordRun = false;
       boolean res = true;
 
@@ -956,6 +968,7 @@ public final class TextCodec implements ByteTransform {
 
                 this.dictMap[h1 & this.hashMask] = e;
                 words++;
+                maxWords = Math.max(maxWords, words);
 
                 // Dictionary full ? Expand or reset index to end of static dictionary
                 if (words >= this.dictSize) {
@@ -1002,7 +1015,7 @@ public final class TextCodec implements ByteTransform {
 
             idx = (idx << 7) | idx2;
 
-            if (idx >= this.dictSize) {
+            if (idx >= maxWords) {
               res = false;
               break;
             }
@@ -1059,9 +1072,14 @@ public final class TextCodec implements ByteTransform {
         }
       }
 
-      output.index = dstIdx;
-      input.index = srcIdx;
-      return (res == true) && (srcIdx == srcEnd);
+      res &= (srcIdx == srcEnd);
+
+      if (res == true) {
+        output.index = dstIdx;
+        input.index = srcIdx;
+      }
+
+      return res;
     }
 
 
@@ -1094,24 +1112,25 @@ public final class TextCodec implements ByteTransform {
       this.dictList = new DictEntry[0];
       this.hashMask = (1 << this.logHashSize) - 1;
       this.staticDictSize = STATIC_DICT_WORDS;
-      this.bsVersion = 6;
+      this.bsVersion = 7;
     }
 
 
     public TextCodec2(Map<String, Object> ctx) {
-      int log = 13;
-      int version = 6;
+      int log = LOG_HASHES_SIZE;
+      int version = 7;
 
       if (ctx != null) {
         // Actual block size
-        final int blockSize = (Integer) ctx.getOrDefault("blockSize", 4 * 1024 * 1024);
+        final int blockSize = (Integer) ctx.getOrDefault("blockSize", 0);
 
         if (blockSize >= 32)
-          log = Math.max(Math.min(Global.log2(blockSize / 32), 24), 13);
+          log = Math.max(Math.min(Global.log2(blockSize / 32), 24), LOG_HASHES_SIZE);
 
-        boolean extraPerf = "TPAQX".equals(ctx.getOrDefault("entropy", ""));
+        final String entropyType = String.valueOf(ctx.getOrDefault("entropy", ""));
+        final boolean extraPerf = "TPAQX".equalsIgnoreCase(entropyType);
         log += (extraPerf == true) ? 1 : 0;
-        version = (Integer) ctx.getOrDefault("bsVersion", 6);
+        version = (Integer) ctx.getOrDefault("bsVersion", 7);
       }
 
       this.logHashSize = log;
@@ -1328,11 +1347,15 @@ public final class TextCodec implements ByteTransform {
           res = false;
         else
           dstIdx = dIdx;
+
+        res &= (srcIdx == srcEnd);
       }
 
-      output.index = dstIdx;
-      input.index = srcIdx;
-      res &= (srcIdx == srcEnd);
+      if (res == true) {
+        output.index = dstIdx;
+        input.index = srcIdx;
+      }
+
       return res;
     }
 
@@ -1341,21 +1364,25 @@ public final class TextCodec implements ByteTransform {
       if (this.dictSize >= MAX_DICT_SIZE)
         return false;
 
-      DictEntry[] newDict = new DictEntry[this.dictSize * 2];
-      System.arraycopy(this.dictList, 0, newDict, 0, this.dictSize);
+      final int newDictSize = this.dictSize << 1;
 
-      for (int i = this.dictSize; i < this.dictSize * 2; i++)
-        newDict[i] = new DictEntry(null, -1, 0, i, 0);
+      if (this.dictList.length < newDictSize) {
+        DictEntry[] newDict = new DictEntry[newDictSize];
+        System.arraycopy(this.dictList, 0, newDict, 0, this.dictSize);
+        this.dictList = newDict;
+      }
 
-      this.dictList = newDict;
-      this.dictSize <<= 1;
+      for (int i = this.dictSize; i < newDictSize; i++)
+        this.dictList[i] = new DictEntry(null, -1, 0, i, 0);
+
+      this.dictSize = newDictSize;
       return true;
     }
 
 
     private int emitSymbols(byte[] src, final int srcIdx, byte[] dst, int dstIdx, final int srcEnd,
         final int dstEnd) {
-      if (dstIdx + 2 * (srcEnd - srcIdx) < dstEnd) {
+      if (srcEnd - srcIdx < ((dstEnd - dstIdx) >> 1)) {
         for (int i = srcIdx; i < srcEnd; i++) {
           final byte cur = src[i];
 
@@ -1451,7 +1478,7 @@ public final class TextCodec implements ByteTransform {
           || (output.index > output.array.length))
         return false;
 
-      this.reset(output.length);
+      this.reset(output.length - output.index);
       final int count = input.length;
       final byte[] src = input.array;
       final byte[] dst = output.array;
@@ -1463,6 +1490,7 @@ public final class TextCodec implements ByteTransform {
       final int dstEnd = dst.length;
       int delimAnchor = isText(src[srcIdx]) ? srcIdx - 1 : srcIdx; // previous delimiter
       int words = this.staticDictSize;
+      int maxWords = this.staticDictSize;
       boolean wordRun = false;
       boolean res = true;
       boolean oldEncoding = this.bsVersion < 6;
@@ -1512,6 +1540,7 @@ public final class TextCodec implements ByteTransform {
 
                 this.dictMap[h1 & this.hashMask] = e;
                 words++;
+                maxWords = Math.max(maxWords, words);
 
                 // Dictionary full ? Expand or reset index to end of static dictionary
                 if (words >= this.dictSize) {
@@ -1561,7 +1590,7 @@ public final class TextCodec implements ByteTransform {
               idx = (idx << 7) | idx2;
 
               // Sanity check
-              if (idx >= this.dictSize) {
+              if (idx >= maxWords) {
                 res = false;
                 break;
               }
@@ -1615,11 +1644,11 @@ public final class TextCodec implements ByteTransform {
                 // multi-byte encodings such as C0 00 or F0 00 00.
                 idx += threeBytes ? V7_INDEX_BASE3 : V7_INDEX_BASE2;
 
-                if (idx >= this.dictSize) {
+                if (idx >= maxWords) {
                   res = false;
                   break;
                 }
-              } else if (idx > this.dictSize) {
+              } else if (idx > maxWords) {
                 res = false;
                 break;
               }
@@ -1700,9 +1729,14 @@ public final class TextCodec implements ByteTransform {
         }
       }
 
-      output.index = dstIdx;
-      input.index = srcIdx;
-      return (res == true) && (srcIdx == srcEnd);
+      res &= (srcIdx == srcEnd);
+
+      if (res == true) {
+        output.index = dstIdx;
+        input.index = srcIdx;
+      }
+
+      return res;
     }
 
 
