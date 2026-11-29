@@ -19,8 +19,10 @@
 package io.github.flanglet.kanzi.transform;
 
 import java.util.Map;
+import java.util.Locale;
 import io.github.flanglet.kanzi.ByteTransform;
 import io.github.flanglet.kanzi.Global;
+import io.github.flanglet.kanzi.Memory;
 import io.github.flanglet.kanzi.SliceByteArray;
 
 /**
@@ -34,8 +36,7 @@ public class RLT implements ByteTransform {
                                                                            // length
   private static final int RUN_THRESHOLD = 3;
   private static final int MAX_RUN = 0xFFFF + RUN_LEN_ENCODE2 + RUN_THRESHOLD - 1;
-  private static final int MAX_RUN4 = MAX_RUN - 4;
-  private static final byte DEFAULT_ESCAPE = (byte) 0xFB;
+  private static final int MAX_RUN8 = MAX_RUN - 8;
 
   private final int[] freqs;
   private final Map<String, Object> ctx;
@@ -89,7 +90,7 @@ public class RLT implements ByteTransform {
     final byte[] src = input.array;
     final byte[] dst = output.array;
     Global.DataType dt = Global.DataType.UNDEFINED;
-    boolean findBestEscape = true;
+    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQ/TPAQX
 
     if (this.ctx != null) {
       dt = (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
@@ -98,168 +99,255 @@ public class RLT implements ByteTransform {
           || (dt == Global.DataType.UTF8))
         return false;
 
-      String entropyType = (String) this.ctx.getOrDefault("entropy", "NONE");
-      entropyType = entropyType.toUpperCase();
+      final String entropyType = ((String) this.ctx.getOrDefault("entropy", ""))
+          .toUpperCase(Locale.ROOT);
 
-      // Fast track if entropy coder is used
-      if (entropyType.equals("NONE") || entropyType.equals("ANS0") || entropyType.equals("HUFFMAN")
-          || entropyType.equals("RANGE"))
-        findBestEscape = false;
+      if (entropyType.equals("TPAQ") || entropyType.equals("TPAQX"))
+        minRun = RUN_THRESHOLD + 1;
     }
 
-    byte escape = DEFAULT_ESCAPE;
     int srcIdx = input.index;
     int dstIdx = output.index;
     final int srcEnd = srcIdx + count;
-    final int srcEnd4 = srcEnd - 4;
-    final int dstEnd = dst.length;
+    final int srcEnd8 = srcEnd - 8;
+    final int dstEnd = output.length;
 
-    if (findBestEscape == true) {
-      for (int i = 0; i < 256; i++)
-        this.freqs[i] = 0;
+    for (int i = 0; i < 256; i++)
+      this.freqs[i] = 0;
 
-      Global.computeHistogramOrder0(src, srcIdx, srcEnd, this.freqs, false);
+    Global.computeHistogramOrder0(src, srcIdx, srcEnd, this.freqs, false);
 
-      if (dt == Global.DataType.UNDEFINED) {
-        dt = Global.detectSimpleType(count, this.freqs);
+    if (dt == Global.DataType.UNDEFINED) {
+      dt = Global.detectSimpleType(count, this.freqs);
 
-        if ((this.ctx != null) && (dt != Global.DataType.UNDEFINED))
-          this.ctx.put("dataType", dt);
+      if ((this.ctx != null) && (dt != Global.DataType.UNDEFINED))
+        this.ctx.put("dataType", dt);
 
-        if ((dt == Global.DataType.DNA) || (dt == Global.DataType.BASE64)
-            || (dt == Global.DataType.UTF8))
-          return false;
-      }
-
-      int minIdx = 0;
-
-      // Select escape symbol
-      if (this.freqs[minIdx] > 0) {
-        for (int i = 1; i < 256; i++) {
-          if (this.freqs[i] < this.freqs[minIdx]) {
-            minIdx = i;
-
-            if (this.freqs[i] == 0)
-              break;
-          }
-        }
-      }
-
-      escape = (byte) minIdx;
+      if ((dt == Global.DataType.DNA) || (dt == Global.DataType.BASE64)
+          || (dt == Global.DataType.UTF8))
+        return false;
     }
 
-    boolean res = true;
-    int run = 0;
-    byte prev = src[srcIdx++];
-    dst[dstIdx++] = escape;
-    dst[dstIdx++] = prev;
+    int minIdx = 0;
 
-    if (prev == escape)
-      dst[dstIdx++] = 0;
+    if (this.freqs[minIdx] > 0) {
+      for (int i = 1; i < 256; i++) {
+        if (this.freqs[i] < this.freqs[minIdx]) {
+          minIdx = i;
 
-    // Main loop
-    while (true) {
-      if (prev == src[srcIdx]) {
-        srcIdx++;
-        run++;
-
-        if (prev == src[srcIdx]) {
-          srcIdx++;
-          run++;
-
-          if (prev == src[srcIdx]) {
-            srcIdx++;
-            run++;
-
-            if (prev == src[srcIdx]) {
-              srcIdx++;
-              run++;
-
-              if ((run < MAX_RUN4) && (srcIdx < srcEnd4))
-                continue;
-            }
-          }
+          if (this.freqs[i] == 0)
+            break;
         }
       }
+    }
 
-      if (run > RUN_THRESHOLD) {
+    final byte escape = (byte) minIdx;
+    final boolean hasEscape = this.freqs[minIdx] > 0;
+    boolean res = true;
+    dst[dstIdx++] = escape;
+
+    final long MASK_01_6 = (0x00000101L << 32) | 0x01010101L;
+    final long MASK_80_6 = (0x00008080L << 32) | 0x80808080L;
+    final long MASK_01_8 = (0x01010101L << 32) | 0x01010101L;
+    final long escMask = MASK_01_6 * (escape & 0xFFL);
+    final long runMask = (minRun == 5) ? 0xFFFFFFFFL : 0x00FFFFFFL;
+
+    // Main loop: load 8 bytes at a time and test whether the leading minRun bytes
+    // are identical ((d1 & runMask) == 0). If not, copy 6 literal bytes at once
+    // whenever the 6 leading positions contain no 3-byte repeat and no escape byte.
+    if (hasEscape == false) {
+      while (srcIdx < srcEnd8) {
+        final long x = Memory.LittleEndian.readLong64(src, srcIdx);
+        final long d1 = x ^ (x >>> 8);
+
+        if ((d1 & runMask) != 0) {
+          final long d2 = d1 | (d1 >>> 8);
+          final long z = ((d2 - MASK_01_6) & ~d2) & MASK_80_6;
+
+          if ((z == 0) && (dstIdx + 8 <= dstEnd)) {
+            Memory.LittleEndian.writeLong64(dst, dstIdx, x);
+            srcIdx += 6;
+            dstIdx += 6;
+            continue;
+          }
+
+          if (dstIdx >= dstEnd) {
+            res = false;
+            break;
+          }
+
+          dst[dstIdx++] = (byte) (x & 0xFF);
+          srcIdx++;
+          continue;
+        }
+
+        final byte cur = (byte) (x & 0xFF);
+        final long v64 = MASK_01_8 * (cur & 0xFFL);
+        final long diff0 = x ^ v64;
+        int run;
+
+        if (diff0 != 0) {
+          run = Long.numberOfTrailingZeros(diff0) >>> 3;
+          srcIdx += run;
+        } else {
+          run = 8;
+          srcIdx += 8;
+
+          while ((run < MAX_RUN8) && (srcIdx <= srcEnd8)) {
+            final long diff = Memory.LittleEndian.readLong64(src, srcIdx) ^ v64;
+
+            if (diff == 0) {
+              srcIdx += 8;
+              run += 8;
+            } else {
+              final int n = Long.numberOfTrailingZeros(diff) >>> 3;
+              srcIdx += n;
+              run += n;
+              break;
+            }
+          }
+
+          while ((run < MAX_RUN) && (srcIdx < srcEnd) && (src[srcIdx] == cur)) {
+            srcIdx++;
+            run++;
+          }
+        }
+
         if (dstIdx + 6 >= dstEnd) {
           res = false;
           break;
         }
 
-        dst[dstIdx++] = prev;
-
-        if (prev == escape)
-          dst[dstIdx++] = (byte) 0;
-
-        dst[dstIdx++] = escape;
-        dstIdx = emitRunLength(dst, dstIdx, run);
-      } else if (prev != escape) {
-        if (dstIdx + run >= dstEnd) {
-          res = false;
-          break;
-        }
-
-        while (run-- > 0)
-          dst[dstIdx++] = prev;
-      } else { // escape literal
-        if (dstIdx + 2 * run >= dstEnd) {
-          res = false;
-          break;
-        }
-
-        while (run-- > 0) {
-          dst[dstIdx++] = escape;
-          dst[dstIdx++] = 0;
-        }
+        dstIdx = emitRunLength(dst, dstIdx, run, escape, cur);
       }
+    } else {
+      while (srcIdx < srcEnd8) {
+        final long x = Memory.LittleEndian.readLong64(src, srcIdx);
+        final long d1 = x ^ (x >>> 8);
 
-      prev = src[srcIdx];
-      srcIdx++;
-      run = 1;
+        if ((d1 & runMask) != 0) {
+          final long d2 = d1 | (d1 >>> 8);
+          final long e = x ^ escMask;
+          final long z = (((d2 - MASK_01_6) & ~d2) | ((e - MASK_01_6) & ~e)) & MASK_80_6;
 
-      if (srcIdx >= srcEnd4)
-        break;
+          if ((z == 0) && (dstIdx + 8 <= dstEnd)) {
+            Memory.LittleEndian.writeLong64(dst, dstIdx, x);
+            srcIdx += 6;
+            dstIdx += 6;
+            continue;
+          }
+
+          final byte cur = (byte) (x & 0xFF);
+
+          if (cur != escape) {
+            if (dstIdx >= dstEnd) {
+              res = false;
+              break;
+            }
+
+            dst[dstIdx++] = cur;
+            srcIdx++;
+          } else {
+            if (dstIdx + 2 >= dstEnd) {
+              res = false;
+              break;
+            }
+
+            dst[dstIdx++] = escape;
+            dst[dstIdx++] = (byte) 0;
+            srcIdx++;
+          }
+
+          continue;
+        }
+
+        final byte cur = (byte) (x & 0xFF);
+        final long v64 = MASK_01_8 * (cur & 0xFFL);
+        final long diff0 = x ^ v64;
+        int run;
+
+        if (diff0 != 0) {
+          run = Long.numberOfTrailingZeros(diff0) >>> 3;
+          srcIdx += run;
+        } else {
+          run = 8;
+          srcIdx += 8;
+
+          while ((run < MAX_RUN8) && (srcIdx <= srcEnd8)) {
+            final long diff = Memory.LittleEndian.readLong64(src, srcIdx) ^ v64;
+
+            if (diff == 0) {
+              srcIdx += 8;
+              run += 8;
+            } else {
+              final int n = Long.numberOfTrailingZeros(diff) >>> 3;
+              srcIdx += n;
+              run += n;
+              break;
+            }
+          }
+
+          while ((run < MAX_RUN) && (srcIdx < srcEnd) && (src[srcIdx] == cur)) {
+            srcIdx++;
+            run++;
+          }
+        }
+
+        if (dstIdx + 6 >= dstEnd) {
+          res = false;
+          break;
+        }
+
+        dstIdx = emitRunLength(dst, dstIdx, run, escape, cur);
+      }
     }
 
     if (res == true) {
-      // run == 1
-      if (prev != escape) {
-        if (dstIdx + run < dstEnd) {
-          while (run-- > 0)
-            dst[dstIdx++] = prev;
-        }
-      } else { // escape literal
-        if (dstIdx + 2 * run < dstEnd) {
-          while (run-- > 0) {
-            dst[dstIdx++] = escape;
-            dst[dstIdx++] = 0;
-          }
-        }
-      }
-
       // Emit the last few bytes
-      while ((srcIdx < srcEnd) && (dstIdx < dstEnd)) {
-        if (src[srcIdx] == escape) {
-          if (dstIdx + 2 >= dstEnd) {
+      while (srcIdx < srcEnd) {
+        final byte cur = src[srcIdx++];
+        int run = 1;
+
+        while ((srcIdx < srcEnd) && (src[srcIdx] == cur)) {
+          srcIdx++;
+          run++;
+        }
+
+        if (run >= minRun) {
+          if (dstIdx + 6 >= dstEnd) {
             res = false;
             break;
           }
 
-          dst[dstIdx++] = escape;
-          dst[dstIdx++] = 0;
-          srcIdx++;
-          continue;
-        }
+          dstIdx = emitRunLength(dst, dstIdx, run, escape, cur);
+        } else if (cur != escape) {
+          if (dstIdx + run >= dstEnd) {
+            res = false;
+            break;
+          }
 
-        dst[dstIdx++] = src[srcIdx++];
+          while (run-- > 0)
+            dst[dstIdx++] = cur;
+        } else {
+          if (dstIdx + (2 * run) >= dstEnd) {
+            res = false;
+            break;
+          }
+
+          while (run-- > 0) {
+            dst[dstIdx++] = escape;
+            dst[dstIdx++] = (byte) 0;
+          }
+        }
       }
 
       res &= (srcIdx == srcEnd);
     }
 
-    res &= ((dstIdx - output.index) < (srcIdx - input.index));
+
+    final int consumed = srcIdx - input.index;
+    final int maxDst = (consumed >= 1024) ? consumed - (consumed >> 10) : consumed;
+    res &= (dstIdx - output.index < maxDst);
     input.index = srcIdx;
     output.index = dstIdx;
     return res;
@@ -271,9 +359,17 @@ public class RLT implements ByteTransform {
    * @param dst the destination byte array
    * @param dstIdx the current index in the destination array
    * @param run the run length to emit
+   * @param escape the escape symbol
+   * @param val the repeated byte
    * @return the updated index in the destination array
    */
-  private static int emitRunLength(byte[] dst, int dstIdx, int run) {
+  private static int emitRunLength(byte[] dst, int dstIdx, int run, byte escape, byte val) {
+    dst[dstIdx++] = val;
+
+    if (val == escape)
+      dst[dstIdx++] = 0;
+
+    dst[dstIdx++] = escape;
     run -= RUN_THRESHOLD;
 
     if (run >= RUN_LEN_ENCODE1) {
