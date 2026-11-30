@@ -18,10 +18,7 @@
 
 package io.github.flanglet.kanzi.entropy;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedList;
-import java.util.List;
 import io.github.flanglet.kanzi.OutputBitStream;
 import io.github.flanglet.kanzi.BitStreamException;
 import io.github.flanglet.kanzi.EntropyEncoder;
@@ -157,12 +154,7 @@ public class HuffmanEncoder implements EntropyEncoder {
             Error.ERR_PROCESS_BLOCK);
 
       if (maxCodeLen > HuffmanCommon.MAX_SYMBOL_SIZE_V4) {
-        // Attempt to limit codes max width
-        maxCodeLen = this.limitCodeLengths(alphabet, freqs, sizes, ranks, count);
-
-        if (maxCodeLen == 0)
-          throw new BitStreamException("Could not generate Huffman codes: invalid code length 0",
-              Error.ERR_PROCESS_BLOCK);
+        maxCodeLen = limitCodeLengths(freqs, sizes, ranks, count);
       }
 
       if (maxCodeLen > HuffmanCommon.MAX_SYMBOL_SIZE_V4) {
@@ -176,6 +168,7 @@ public class HuffmanEncoder implements EntropyEncoder {
           n++;
         }
       } else {
+        System.arraycopy(this.alphabet, 0, ranks, 0, count);
         HuffmanCommon.generateCanonicalCodes(sizes, this.codes, ranks, count,
             HuffmanCommon.MAX_SYMBOL_SIZE_V4);
       }
@@ -199,99 +192,174 @@ public class HuffmanEncoder implements EntropyEncoder {
     return count;
   }
 
-  /**
-   * Limits the code lengths to {@code HuffmanCommon.MAX_SYMBOL_SIZE_V4} by adjusting the code
-   * lengths and repaying any bit debt.
-   *
-   * @param alphabet The array of symbols in the alphabet.
-   * @param freqs The frequencies of the symbols.
-   * @param sizes The array to store the adjusted code lengths.
-   * @param ranks The array of symbols sorted by frequency.
-   * @param count The number of symbols in the alphabet.
-   * @return The maximum code length after adjustment, or 0 if an error occurs.
-   */
-  private int limitCodeLengths(int[] alphabet, int[] freqs, short[] sizes, int[] ranks, int count) {
-    int n = 0;
-    int debt = 0;
+  private static int limitCodeLengths(int[] freqs, short[] sizes, int[] ranks, int count) {
+    final int maxLen = HuffmanCommon.MAX_SYMBOL_SIZE_V4;
+    int kraftSum = 0;
 
-    // Fold over-the-limit sizes, skip at-the-limit sizes => incur bit debt
-    while (sizes[ranks[n]] >= HuffmanCommon.MAX_SYMBOL_SIZE_V4) {
-      debt += (sizes[ranks[n]] - HuffmanCommon.MAX_SYMBOL_SIZE_V4);
-      sizes[ranks[n]] = HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      n++;
+    // Clamp lengths and sum Kraft weights in units of 2^-maxLen.
+    for (int i = 0; i < count; i++) {
+      final int s = ranks[i];
+      sizes[s] = (short) Math.min(sizes[s], maxLen);
+      kraftSum += 1 << (maxLen - sizes[s]);
     }
 
-    // Check (up to) 6 levels; one list per size delta
-    List<LinkedList<Integer>> ll = new ArrayList<>(10);
+    int debt = kraftSum - (1 << maxLen);
 
-    for (int i = 0; i < 6; i++)
-      ll.add(new LinkedList<>());
+    if (debt <= 0)
+      return maxLen;
 
-    while (n < count) {
-      final int idx = HuffmanCommon.MAX_SYMBOL_SIZE_V4 - 1 - sizes[ranks[n]];
+    // Repay the excess by lengthening the lowest-cost eligible symbol.
+    while (debt > 0) {
+      int bestSymbol = -1;
+      int bestStep = 0;
+      long bestCost = Long.MAX_VALUE;
 
-      if ((idx >= ll.size()) || (debt < (1 << idx)))
+      for (int i = 0; i < count; i++) {
+        final int s = ranks[i];
+        final int idx = maxLen - 1 - sizes[s];
+
+        if (idx < 0)
+          continue;
+
+        final int step = 1 << idx;
+
+        if (step > debt)
+          break;
+
+        final long cost = ((long) freqs[s] << (maxLen - 1)) >>> idx;
+
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestSymbol = s;
+          bestStep = step;
+        }
+      }
+
+      if (bestSymbol < 0) {
+        for (int i = 0; i < count; i++) {
+          final int s = ranks[i];
+
+          if (sizes[s] < maxLen) {
+            bestSymbol = s;
+            bestStep = 1 << (maxLen - 1 - sizes[s]);
+            break;
+          }
+        }
+      }
+
+      sizes[bestSymbol]++;
+      debt -= bestStep;
+    }
+
+    // Use any remaining capacity to shorten the highest-frequency eligible symbol.
+    int spare = -debt;
+
+    while (spare > 0) {
+      int bestSymbol = -1;
+      int bestStep = 0;
+
+      for (int i = count - 1; i >= 0; i--) {
+        final int s = ranks[i];
+
+        if (sizes[s] <= 1)
+          continue;
+
+        final int step = 1 << (maxLen - sizes[s]);
+
+        if (step <= spare) {
+          bestSymbol = s;
+          bestStep = step;
+          break;
+        }
+      }
+
+      if (bestSymbol < 0)
         break;
 
-      ll.get(idx).add(ranks[n]);
-      n++;
+      sizes[bestSymbol]--;
+      spare -= bestStep;
     }
 
-    int idx = ll.size() - 1;
+    return maxLen;
+  }
 
-    // Repay bit debt in a "semi optimized" way
-    while ((debt > 0) && (idx >= 0)) {
-      LinkedList<Integer> l = ll.get(idx);
+  // Sort by increasing frequency, preserving the initial symbol order for ties.
+  private static void sortRanks(int[] ranks, int count) {
+    if (count < 24) {
+      for (int i = 1; i < count; i++) {
+        final int rank = ranks[i];
+        int j = i;
 
-      if ((l.isEmpty() == true) || (debt < (1 << idx))) {
-        idx--;
-        continue;
+        while ((j > 0) && (ranks[j - 1] > rank)) {
+          ranks[j] = ranks[j - 1];
+          j--;
+        }
+
+        ranks[j] = rank;
       }
 
-      final int r = l.removeFirst();
-      sizes[r]++;
-      debt -= (1 << idx);
+      return;
     }
 
-    idx = 0;
+    final int[] low = new int[256];
+    final int[] mid = new int[256];
+    final int[] tmp = new int[count];
+    int maxFreqBits = 0;
 
-    // Adjust if necessary
-    while ((debt > 0) && (idx < ll.size())) {
-      LinkedList<Integer> l = ll.get(idx);
-
-      if (l.isEmpty() == true) {
-        idx++;
-        continue;
-      }
-
-      final int r = l.removeFirst();
-      sizes[r]++;
-      debt -= (1 << idx);
+    for (int i = 0; i < count; i++) {
+      final int freq = ranks[i] >>> 8;
+      maxFreqBits |= freq;
+      low[freq & 0xFF]++;
+      mid[(freq >>> 8) & 0xFF]++;
     }
 
-    if (debt > 0) {
-      // Fallback to slow (more accurate) path if fast path failed to repay the debt
-      int[] f = new int[count];
-      int[] symbols = new int[count];
-      int totalFreq = 0;
+    int lowOffset = 0;
+    int midOffset = 0;
 
-      for (int i = 0; i < count; i++) {
-        f[i] = freqs[this.alphabet[i]];
-        totalFreq += f[i];
-      }
-
-      // Renormalize to a smaller scale
-      EntropyUtils.normalizeFrequencies(f, symbols, totalFreq, HuffmanCommon.MAX_CHUNK_SIZE >> 3);
-
-      for (int i = 0; i < count; i++) {
-        freqs[alphabet[i]] = f[i];
-        ranks[i] = (f[i] << 8) | alphabet[i];
-      }
-
-      return this.computeCodeLengths(sizes, ranks, count);
+    for (int i = 0; i < 256; i++) {
+      final int n0 = low[i];
+      final int n1 = mid[i];
+      low[i] = lowOffset;
+      mid[i] = midOffset;
+      lowOffset += n0;
+      midOffset += n1;
     }
 
-    return HuffmanCommon.MAX_SYMBOL_SIZE_V4;
+    for (int i = 0; i < count; i++) {
+      final int rank = ranks[i];
+      tmp[low[(rank >>> 8) & 0xFF]++] = rank;
+    }
+
+    if (maxFreqBits < 256) {
+      System.arraycopy(tmp, 0, ranks, 0, count);
+      return;
+    }
+
+    for (int rank : tmp)
+      ranks[mid[(rank >>> 16) & 0xFF]++] = rank;
+
+    if (maxFreqBits < 65536)
+      return;
+
+    final int[] high = new int[16];
+
+    for (int i = 0; i < count; i++)
+      high[ranks[i] >>> 24]++;
+
+    int offset = 0;
+
+    for (int i = 0; i < high.length; i++) {
+      final int n = high[i];
+      high[i] = offset;
+      offset += n;
+    }
+
+    for (int i = 0; i < count; i++) {
+      final int rank = ranks[i];
+      tmp[high[rank >>> 24]++] = rank;
+    }
+
+    System.arraycopy(tmp, 0, ranks, 0, count);
   }
 
   /**
@@ -305,17 +373,16 @@ public class HuffmanEncoder implements EntropyEncoder {
    * @see #computeInPlaceSizesPhase2(int[], int)
    */
   private int computeCodeLengths(short[] sizes, int[] ranks, int count) {
-    // Sort ranks by increasing frequencies (first key) and increasing value (second
-    // key)
-    Arrays.sort(ranks, 0, count);
-    int[] freqs = new int[256];
+    sortRanks(ranks, count);
+
+    if ((ranks[0] >>> 8) == 0)
+      return 0;
+
+    final int[] freqs = new int[count];
 
     for (int i = 0; i < count; i++) {
       freqs[i] = ranks[i] >>> 8;
       ranks[i] &= 0xFF;
-
-      if (freqs[i] == 0)
-        return 0;
     }
 
     // See [In-Place Calculation of Minimum-Redundancy Codes]
@@ -539,11 +606,30 @@ public class HuffmanEncoder implements EntropyEncoder {
       for (int i = 0; i < 256; i++)
         Arrays.fill(this.freqsOrder1[i], 0);
 
-      Global.computeHistogramOrder1(block, startChunk, startChunk + sizeChunk,
-          this.freqsOrder1, false);
+      final int fragSize = sizeChunk >>> 2;
+
+      for (int j = 0; j < 4; j++) {
+        final int start = startChunk + j * fragSize;
+        Global.computeHistogramOrder1(block, start, start + fragSize, this.freqsOrder1, false);
+      }
 
       for (int ctx = 0; ctx < 256; ctx++) {
-        this.updateFrequencies(this.freqsOrder1[ctx]);
+        final int[] freqs = this.freqsOrder1[ctx];
+        boolean hasSymbol = false;
+
+        for (int f : freqs) {
+          if (f != 0) {
+            hasSymbol = true;
+            break;
+          }
+        }
+
+        if (!hasSymbol) {
+          EntropyUtils.encodeAlphabet(this.bitstream, this.alphabet, 0);
+          continue;
+        }
+
+        this.updateFrequencies(freqs);
         final int base = ctx << 8;
 
         for (int sym = 0; sym < 256; sym++) {
@@ -552,41 +638,73 @@ public class HuffmanEncoder implements EntropyEncoder {
         }
       }
 
-      final int fragSize = sizeChunk >>> 2;
-      final int stride = ((fragSize * 12 + 7) >>> 3) + 1;
-      final int minBufSize = (4 * stride) + 8;
+      // Give each fragment room for twelve bits per symbol and 64-bit stores.
+      final int stride = ((fragSize * 12 + 7) >>> 3) + 8;
+      final int minBufSize = 4 * stride;
 
       if (this.buffer.length < minBufSize)
         this.buffer = new byte[minBufSize];
 
       final int[] nbBits = new int[4];
+      final long[] states = new long[4];
+      final int[] pendingBits = new int[4];
+      final int[] prevs = new int[4];
+      final int[] positions = {0, stride, 2 * stride, 3 * stride};
+      final int fragSize4 = fragSize & -4;
+
+      for (int i = 0; i < fragSize4; i += 4) {
+        for (int j = 0; j < 4; j++) {
+          final int base = startChunk + j * fragSize + i;
+          final int s0 = block[base] & 0xFF;
+          final int s1 = block[base + 1] & 0xFF;
+          final int s2 = block[base + 2] & 0xFF;
+          final int s3 = block[base + 3] & 0xFF;
+          final int c0 = this.codesOrder1[(prevs[j] << 8) | s0] & 0xFFFF;
+          final int c1 = this.codesOrder1[(s0 << 8) | s1] & 0xFFFF;
+          final int c2 = this.codesOrder1[(s1 << 8) | s2] & 0xFFFF;
+          final int c3 = this.codesOrder1[(s2 << 8) | s3] & 0xFFFF;
+          final int l0 = c0 >>> 12;
+          final int l1 = c1 >>> 12;
+          final int l2 = c2 >>> 12;
+          final int l3 = c3 >>> 12;
+          final int pack01 = ((c0 & 0xFFF) << l1) | (c1 & 0xFFF);
+          final int pack23 = ((c2 & 0xFFF) << l3) | (c3 & 0xFFF);
+          long state = (states[j] << (l0 + l1)) | pack01;
+          state = (state << (l2 + l3)) | pack23;
+          final int bits = pendingBits[j] + l0 + l1 + l2 + l3;
+          BigEndian.writeLong64(this.buffer, positions[j], state << (64 - bits));
+          positions[j] += bits >>> 3;
+          pendingBits[j] = bits & 7;
+          states[j] = state;
+          prevs[j] = s3;
+        }
+      }
 
       for (int j = 0; j < 4; j++) {
         final int fragStart = startChunk + j * fragSize;
-        int prev = (j == 0) ? 0 : (block[fragStart - 1] & 0xFF);
-        int pos = j * stride;
-        int pendingBits = 0;
-        long pending = 0;
+        int prev = prevs[j];
+        int pos = positions[j];
+        int bits = pendingBits[j];
+        long state = states[j];
 
-        for (int i = fragStart, limit = fragStart + fragSize; i < limit; i++) {
+        for (int i = fragStart + fragSize4, limit = fragStart + fragSize; i < limit; i++) {
           final int val = block[i] & 0xFF;
           final int code = this.codesOrder1[(prev << 8) | val] & 0xFFFF;
-          final int codeLen = code >>> 12;
-          pending = (pending << codeLen) | (code & 0xFFF);
-          pendingBits += codeLen;
-
-          while (pendingBits >= 8) {
-            pendingBits -= 8;
-            this.buffer[pos++] = (byte) (pending >>> pendingBits);
-          }
-
+          final int len = code >>> 12;
+          state = (state << len) | (code & 0xFFF);
+          bits += len;
           prev = val;
         }
 
-        nbBits[j] = ((pos - (j * stride)) << 3) + pendingBits;
+        nbBits[j] = ((pos - j * stride) << 3) + bits;
 
-        if (pendingBits > 0)
-          this.buffer[pos] = (byte) (pending << (8 - pendingBits));
+        while (bits >= 8) {
+          bits -= 8;
+          this.buffer[pos++] = (byte) (state >>> bits);
+        }
+
+        if (bits > 0)
+          this.buffer[pos] = (byte) (state << (8 - bits));
       }
 
       for (int j = 0; j < 4; j++)

@@ -183,34 +183,30 @@ public class HuffmanDecoder implements EntropyDecoder {
    * @param count The number of symbols in the alphabet.
    */
   private void buildDecodingTables(int count) {
-    // Initialize table with non zero values.
-    // If the bitstream is altered, the decoder may access these default table
-    // values.
-    // The number of consumed bits cannot be 0.
-    for (int i = 0; i < this.table.length; i++)
-      this.table[i] = 7;
-
-    int length = 0;
-    final int shift = this.maxSymbolSize;
+    int prevEnd = 0;
 
     for (int i = 0; i < count; i++) {
       final int s = this.alphabet[i];
+      final int len = this.sizes[s];
+      final int width = 1 << (this.maxSymbolSize - len);
+      final int begin = this.codes[s] * width;
+      final int end = begin + width;
 
-      if (this.sizes[s] > length)
-        length = this.sizes[s];
+      if ((begin < prevEnd) || (end > this.table.length)) {
+        throw new BitStreamException("Invalid bitstream: incorrect Huffman code",
+            BitStreamException.INVALID_STREAM);
+      }
 
-      // code -> size, symbol
-      final short val = (short) ((this.sizes[s] << 8) | s);
-      final int code = this.codes[s];
+      // Unused prefixes must consume a nonzero number of bits.
+      if (begin > prevEnd)
+        Arrays.fill(this.table, prevEnd, begin, (short) 7);
 
-      // All this.maxSymbolSize bit values read from the bit stream and
-      // starting with the same prefix point to symbol s
-      int idx = code << (shift - length);
-      final int end = idx + (1 << (shift - length));
-
-      while (idx < end)
-        this.table[idx++] = val;
+      Arrays.fill(this.table, begin, end, (short) ((len << 8) | s));
+      prevEnd = end;
     }
+
+    if (prevEnd < this.table.length)
+      Arrays.fill(this.table, prevEnd, this.table.length, (short) 7);
   }
 
   /**
@@ -635,42 +631,42 @@ public class HuffmanDecoder implements EntropyDecoder {
         continue;
       }
 
-      Arrays.fill(this.tablesOrder1, (short) 0);
-
       for (int ctx = 0; ctx < 256; ctx++) {
         final int alphabetSize = this.readLengths();
         final int base = ctx << 12;
 
+        if (alphabetSize == 0) {
+          if (this.tablesOrder1[base] != 0)
+            Arrays.fill(this.tablesOrder1, base, base + (1 << 12), (short) 0);
+
+          continue;
+        }
+
+        int prevEnd = base;
+
         for (int i = 0; i < alphabetSize; i++) {
           final int sym = this.alphabet[i];
           final int len = this.sizes[sym];
+          final int width = 1 << (12 - len);
+          final int begin = base + this.codes[sym] * width;
+          final int limit = begin + width;
 
-          if ((len <= 0) || (len > this.maxSymbolSize))
+          if ((begin < prevEnd) || (limit > base + (1 << 12)))
             return -1;
 
-          final int begin = this.codes[sym] << (12 - len);
-          final int limit = begin + (1 << (12 - len));
+          if (begin > prevEnd)
+            Arrays.fill(this.tablesOrder1, prevEnd, begin, (short) 0);
 
-          if (limit > (1 << 12))
-            return -1;
-
-          final short entry = (short) ((sym << 8) | len);
-
-          for (int k = begin; k < limit; k++) {
-            if (this.tablesOrder1[base + k] != 0)
-              return -1;
-
-            this.tablesOrder1[base + k] = entry;
-          }
+          Arrays.fill(this.tablesOrder1, begin, limit, (short) ((sym << 8) | len));
+          prevEnd = limit;
         }
+
+        if (prevEnd < base + (1 << 12))
+          Arrays.fill(this.tablesOrder1, prevEnd, base + (1 << 12), (short) 0);
       }
 
       final int fragSize = sizeChunk >>> 2;
       final int[] nbBits = new int[4];
-      final int maxBufSize = ((fragSize * 12 + 7) >>> 3) + 2;
-
-      if (this.buffer.length < maxBufSize)
-        this.buffer = new byte[maxBufSize];
 
       for (int j = 0; j < 4; j++) {
         final int bits = EntropyUtils.readVarInt(this.bitstream);
@@ -681,31 +677,61 @@ public class HuffmanDecoder implements EntropyDecoder {
         nbBits[j] = bits;
       }
 
+      final int stride = ((fragSize * 12 + 7) >>> 3) + 8;
+      final int minBufSize = 4 * stride;
+
+      if (this.buffer.length < minBufSize)
+        this.buffer = new byte[minBufSize];
+
+      final long[] states = new long[4];
+      final int[] bits = new int[4];
+      final int[] prevs = new int[4];
+      final int[] positions = {0, stride, 2 * stride, 3 * stride};
+
       for (int j = 0; j < 4; j++) {
-        final int bits = nbBits[j];
-        final int bytes = (bits + 7) >>> 3;
-        Arrays.fill(this.buffer, 0, bytes + 2, (byte) 0);
-        this.bitstream.readBits(this.buffer, 0, bits);
+        final int pos = positions[j];
+        final int payloadBytes = (nbBits[j] + 7) >>> 3;
+        this.bitstream.readBits(this.buffer, pos, nbBits[j]);
+        Arrays.fill(this.buffer, pos + payloadBytes, pos + payloadBytes + 8, (byte) 0);
+      }
 
-        int bitPosition = 0;
-        int prev = (j == 0) ? 0 : (block[startChunk + j * fragSize - 1] & 0xFF);
-        for (int i = 0; i < fragSize; i++) {
-          final int bytePos = bitPosition >>> 3;
-          final int bitOffset = bitPosition & 7;
-          final int prefix = (((this.buffer[bytePos] & 0xFF) << 16)
-              | ((this.buffer[bytePos + 1] & 0xFF) << 8)
-              | (this.buffer[bytePos + 2] & 0xFF)) >>> (12 - bitOffset) & 0xFFF;
-          final int val = this.tablesOrder1[(prev << 12) | prefix] & 0xFFFF;
-          final int len = val & 0xFF;
+      boolean invalid = false;
 
-          if ((len == 0) || ((bitPosition += len) > bits))
-            return -1;
-
-          prev = val >>> 8;
-          block[startChunk + j * fragSize + i] = (byte) prev;
+      // Refill each fragment once per group of up to four symbols.
+      for (int i = 0; i < fragSize; i += 4) {
+        for (int j = 0; j < 4; j++) {
+          final int shift = (56 - bits[j]) & -8;
+          states[j] = (states[j] << shift)
+              | (Memory.BigEndian.readLong64(this.buffer, positions[j]) >>> (63 - shift) >>> 1);
+          positions[j] += shift >>> 3;
+          bits[j] += shift - 12;
         }
 
-        if (bitPosition != bits)
+        final int limit = Math.min(i + 4, fragSize);
+
+        for (int k = i; k < limit; k++) {
+          for (int j = 0; j < 4; j++) {
+            final int prefix = (int) (states[j] >>> bits[j]) & TABLE_MASK_V4;
+            final int val = this.tablesOrder1[(prevs[j] << 12) | prefix] & 0xFFFF;
+            final int len = val & 0xFF;
+            invalid |= len == 0;
+            bits[j] -= len;
+            prevs[j] = val >>> 8;
+            block[startChunk + j * fragSize + k] = (byte) prevs[j];
+          }
+        }
+
+        for (int j = 0; j < 4; j++)
+          bits[j] += 12;
+      }
+
+      if (invalid)
+        return -1;
+
+      for (int j = 0; j < 4; j++) {
+        final int used = ((positions[j] - j * stride) << 3) - bits[j];
+
+        if (used != nbBits[j])
           return -1;
       }
 

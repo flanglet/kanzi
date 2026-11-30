@@ -73,7 +73,8 @@ public final class HuffmanCommon {
 
     // Sort symbols by increasing size (first key) and increasing value (second key)
     if (count > 1) {
-      final byte[] present = new byte[256];
+      boolean sorted = true;
+      int prev = -1;
       final short[] offsets = new short[MAX_SYMBOL_SIZE_V4 + 1];
 
       for (int i = 0; i < count; i++) {
@@ -90,10 +91,8 @@ public final class HuffmanCommon {
         if ((len > maxSymbolSize) || (len > MAX_SYMBOL_SIZE_V4))
           return -1;
 
-        if (present[s] != 0)
-          return -1;
-
-        present[s] = 1;
+        sorted &= s > prev;
+        prev = s;
         offsets[len]++;
       }
 
@@ -105,11 +104,31 @@ public final class HuffmanCommon {
         offset += n;
       }
 
-      // Scanning symbols in value order preserves the previous tie break.
-      for (int s = 0; s < 256; s++) {
-        if (present[s] != 0) {
-          final int len = sizes[s];
-          symbols[offsets[len]++] = s;
+      if (sorted) {
+        final int[] tmp = new int[count];
+
+        for (int i = 0; i < count; i++) {
+          final int s = symbols[i];
+          tmp[offsets[sizes[s]]++] = s;
+        }
+
+        System.arraycopy(tmp, 0, symbols, 0, count);
+      } else {
+        final boolean[] present = new boolean[256];
+
+        for (int i = 0; i < count; i++) {
+          final int s = symbols[i];
+
+          if (present[s])
+            return -1;
+
+          present[s] = true;
+        }
+
+        // Scanning symbols in value order preserves the tie break.
+        for (int s = 0; s < 256; s++) {
+          if (present[s])
+            symbols[offsets[sizes[s]]++] = s;
         }
       }
     }
