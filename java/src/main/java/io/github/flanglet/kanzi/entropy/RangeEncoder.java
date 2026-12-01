@@ -74,14 +74,6 @@ public final class RangeEncoder implements EntropyEncoder {
   private static final int MAX_CHUNK_SIZE = 1 << 30;
 
   /**
-   * The lower bound of the current range.
-   */
-  private long low;
-  /**
-   * The current range value.
-   */
-  private long range;
-  /**
    * The alphabet of symbols, mapping internal indices to actual byte values.
    */
   private final int[] alphabet;
@@ -92,14 +84,13 @@ public final class RangeEncoder implements EntropyEncoder {
   /**
    * The cumulative frequencies of symbols, used to determine the sub-range for each symbol.
    */
-  private final long[] cumFreqs;
+  private final char[] cumFreqs;
   /**
    * The output bitstream to which compressed data is written.
    */
   private final OutputBitStream bitstream;
   private final int chunkSize;
   private final int logRange;
-  private int shift;
 
   /**
    * Creates a new {@code RangeEncoder} with the specified output bitstream and a default chunk size
@@ -120,7 +111,7 @@ public final class RangeEncoder implements EntropyEncoder {
    * @param chunkSize The size of data chunks to process. Must be at least 1024 and at most
    *        {@link #MAX_CHUNK_SIZE}.
    * @param logRange The log range for the range encoder. This value determines the precision of the
-   *        frequency table. Must be in the range [8, 16].
+   *        frequency table. Must be in the range [8, 15].
    * @throws NullPointerException if {@code bs} is {@code null}.
    * @throws IllegalArgumentException if {@code chunkSize} or {@code logRange} is out of range.
    */
@@ -142,7 +133,7 @@ public final class RangeEncoder implements EntropyEncoder {
     this.bitstream = bs;
     this.alphabet = new int[256];
     this.freqs = new int[256];
-    this.cumFreqs = new long[257];
+    this.cumFreqs = new char[257];
     this.logRange = logRange;
     this.chunkSize = chunkSize;
   }
@@ -167,7 +158,7 @@ public final class RangeEncoder implements EntropyEncoder {
 
       // Create histogram of frequencies scaled to 'range'
       for (int i = 0; i < 256; i++)
-        this.cumFreqs[i + 1] = this.cumFreqs[i] + frequencies[i];
+        this.cumFreqs[i + 1] = (char) (this.cumFreqs[i] + frequencies[i]);
     }
 
     this.encodeHeader(alphabetSize, this.alphabet, frequencies, lr);
@@ -194,10 +185,7 @@ public final class RangeEncoder implements EntropyEncoder {
 
     this.bitstream.writeBits(lr - 8, 3); // logRange
     final int chkSize = (alphabetSize >= 64) ? 8 : 6;
-    int llr = 3;
-
-    while (1 << llr <= lr)
-      llr++;
+    final int llr = Global.log2(lr) + 1;
 
     // Encode all frequencies (but the first one) by chunks of size 'inc'
     for (int i = 1; i < alphabetSize; i += chkSize) {
@@ -254,8 +242,6 @@ public final class RangeEncoder implements EntropyEncoder {
 
     while (startChunk < end) {
       final int endChunk = (startChunk + sz < end) ? startChunk + sz : end;
-      this.range = TOP_RANGE;
-      this.low = 0;
       int lr = this.logRange;
 
       // Lower log range if the size of the data chunk is small
@@ -268,51 +254,40 @@ public final class RangeEncoder implements EntropyEncoder {
         continue;
       }
 
-      this.shift = lr;
-
-      for (int i = startChunk; i < endChunk; i++)
-        this.encodeByte(block[i]);
-
-      // Flush 'low'
-      this.bitstream.writeBits(this.low, 60);
+      this.encodeChunk(block, startChunk, endChunk, lr);
       startChunk = endChunk;
     }
 
     return count;
   }
 
-  /**
-   * Encodes a single byte into the bitstream.
-   * <p>
-   * This method updates the range and low value based on the symbol's frequency.
-   * </p>
-   *
-   * @param b The byte to encode.
-   */
-  protected void encodeByte(byte b) {
-    // Compute next low and range
-    final int symbol = b & 0xFF;
-    final long cumFreq = this.cumFreqs[symbol];
-    final long freq = this.cumFreqs[symbol + 1] - cumFreq;
-    this.range >>>= this.shift;
-    this.low += (cumFreq * this.range);
-    this.range *= freq;
+  private void encodeChunk(byte[] block, int start, int end, int shift) {
+    long low = 0;
+    long range = TOP_RANGE;
+    final OutputBitStream bs = this.bitstream;
 
-    // If the left-most digits are the same throughout the range, write bits to
-    // bitstream
-    while (true) {
-      if (((this.low ^ (this.low + this.range)) & RANGE_MASK) != 0) {
-        if (this.range > BOTTOM_RANGE)
-          break;
+    for (int i = start; i < end; i++) {
+      final int symbol = block[i] & 0xFF;
+      range >>>= shift;
+      low += this.cumFreqs[symbol] * range;
+      range *= this.freqs[symbol];
 
-        // Normalize
-        this.range = -this.low & BOTTOM_RANGE;
+      // Flush the shared leading bits and normalize the remaining range.
+      while (true) {
+        if (((low ^ (low + range)) & RANGE_MASK) != 0) {
+          if (range > BOTTOM_RANGE)
+            break;
+
+          range = -low & BOTTOM_RANGE;
+        }
+
+        bs.writeBits(low >>> 32, 28);
+        range <<= 28;
+        low <<= 28;
       }
-
-      this.bitstream.writeBits(this.low >>> 32, 28);
-      this.range <<= 28;
-      this.low <<= 28;
     }
+
+    bs.writeBits(low, 60);
   }
 
   /**

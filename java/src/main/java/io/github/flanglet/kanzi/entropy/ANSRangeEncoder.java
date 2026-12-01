@@ -177,18 +177,16 @@ public class ANSRangeEncoder implements EntropyEncoder {
     for (int k = 0; k < endk; k++) {
       final int[] f = frequencies[k];
       final Symbol[] symb = this.symbols[k];
-      final int alphabetSize = EntropyUtils.normalizeFrequencies(f, alphabet, f[256], 1 << lr);
+      final int alphabetSize =
+          (f[256] == 0) ? 0 : EntropyUtils.normalizeFrequencies(f, alphabet, f[256], 1 << lr);
 
       if (alphabetSize > 0) {
         int sum = 0;
 
-        for (int i = 0, count = 0; (i < 256) && (count < alphabetSize); i++) {
-          if (f[i] == 0)
-            continue;
-
-          symb[i].reset(sum, f[i], lr);
-          sum += f[i];
-          count++;
+        for (int i = 0; i < alphabetSize; i++) {
+          final int symbol = alphabet[i];
+          symb[symbol].reset(sum, f[symbol], lr);
+          sum += f[symbol];
         }
       }
 
@@ -321,16 +319,17 @@ public class ANSRangeEncoder implements EntropyEncoder {
    */
   private int encodeSymbol(int[] idx, int st, Symbol sym) {
     final int x = (st >= sym.xMax) ? 1 : 0;
-    this.buffer[idx[0]] = (byte) st;
-    idx[0] -= x;
-    this.buffer[idx[0]] = (byte) (st >> 8);
-    idx[0] -= x;
+    final int pos = idx[0];
+    this.buffer[pos] = (byte) st;
+    this.buffer[pos - 1] = (byte) (st >>> 8);
+    idx[0] -= 2 * x;
     st >>= (-x & 16);
 
     // Compute next ANS state
     // C(s,x) = M floor(x/q_s) + mod(x,q_s) + b_s where b_s = q_0 + ... + q_{s-1}
     // st = ((st / freq) << lr) + (st % freq) + cumFreq[prv];
-    final int q = (int) ((st * sym.invFreq) >> sym.invShift);
+    final int high = (int) ((st * Integer.toUnsignedLong(sym.invFreq)) >>> 32);
+    final int q = high >>> sym.invShift;
     return st + sym.bias + q * sym.cmplFreq;
   }
 
@@ -357,7 +356,20 @@ public class ANSRangeEncoder implements EntropyEncoder {
     if (this.order == 0) {
       final Symbol[] symb = this.symbols[0];
 
-      for (int i = end4 - 1; i > start; i -= 4) {
+      int i = end4 - 1;
+
+      for (; i >= start + 7; i -= 8) {
+        st0 = encodeSymbol(idx, st0, symb[block[i] & 0xFF]);
+        st1 = encodeSymbol(idx, st1, symb[block[i - 1] & 0xFF]);
+        st2 = encodeSymbol(idx, st2, symb[block[i - 2] & 0xFF]);
+        st3 = encodeSymbol(idx, st3, symb[block[i - 3] & 0xFF]);
+        st0 = encodeSymbol(idx, st0, symb[block[i - 4] & 0xFF]);
+        st1 = encodeSymbol(idx, st1, symb[block[i - 5] & 0xFF]);
+        st2 = encodeSymbol(idx, st2, symb[block[i - 6] & 0xFF]);
+        st3 = encodeSymbol(idx, st3, symb[block[i - 7] & 0xFF]);
+      }
+
+      for (; i > start; i -= 4) {
         st0 = encodeSymbol(idx, st0, symb[block[i] & 0xFF]);
         st1 = encodeSymbol(idx, st1, symb[block[i - 1] & 0xFF]);
         st2 = encodeSymbol(idx, st2, symb[block[i - 2] & 0xFF]);
@@ -464,11 +476,11 @@ public class ANSRangeEncoder implements EntropyEncoder {
   public void dispose() {}
 
   static class Symbol {
-    int xMax; // (Exclusive) upper bound of pre-normalization interval
-    int bias; // Bias
-    int cmplFreq; // Complement of frequency: (1 << scale_bits) - freq
-    int invShift; // Reciprocal shift
-    long invFreq; // Fixed-point reciprocal frequency
+    int xMax; // Exclusive upper bound of the pre-normalization interval
+    int invFreq; // Unsigned fixed-point reciprocal frequency
+    int bias;
+    short cmplFreq; // Complement of frequency: (1 << logRange) - freq
+    short invShift; // Reciprocal shift minus 32
 
     /**
      * Resets the symbol's encoding parameters.
@@ -483,21 +495,18 @@ public class ANSRangeEncoder implements EntropyEncoder {
         freq = (1 << logRange) - 1;
 
       this.xMax = ((ANS_TOP >>> logRange) << 16) * freq;
-      this.cmplFreq = (1 << logRange) - freq;
+      this.cmplFreq = (short) ((1 << logRange) - freq);
 
       if (freq < 2) {
-        this.invFreq = 0xFFFFFFFFL;
-        this.invShift = 32;
+        this.invFreq = 0xFFFFFFFF;
+        this.invShift = 0;
         this.bias = cumFreq + (1 << logRange) - 1;
       } else {
-        int shift = 0;
-
-        while (freq > (1 << shift))
-          shift++;
+        final int shift = Integer.SIZE - Integer.numberOfLeadingZeros(freq - 1);
 
         // Alverson, "Integer Division using reciprocals"
-        this.invFreq = (((1L << (shift + 31)) + freq - 1) / freq) & 0xFFFFFFFFL;
-        this.invShift = 32 + shift - 1;
+        this.invFreq = (int) (((1L << (shift + 31)) + freq - 1) / freq);
+        this.invShift = (short) (shift - 1);
         this.bias = cumFreq;
       }
     }

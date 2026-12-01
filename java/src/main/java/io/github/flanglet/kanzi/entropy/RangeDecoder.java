@@ -18,7 +18,9 @@
 
 package io.github.flanglet.kanzi.entropy;
 
+import java.util.Arrays;
 import io.github.flanglet.kanzi.BitStreamException;
+import io.github.flanglet.kanzi.Global;
 import io.github.flanglet.kanzi.InputBitStream;
 import io.github.flanglet.kanzi.EntropyDecoder;
 
@@ -68,18 +70,6 @@ public final class RangeDecoder implements EntropyDecoder {
    */
   private static final int MAX_CHUNK_SIZE = 1 << 30;
   /**
-   * The current code value read from the bitstream, representing a point within the range.
-   */
-  private long code;
-  /**
-   * The lower bound of the current range.
-   */
-  private long low;
-  /**
-   * The current range value.
-   */
-  private long range;
-  /**
    * The alphabet of symbols, mapping internal indices to actual byte values.
    */
   private final int[] alphabet;
@@ -87,14 +77,7 @@ public final class RangeDecoder implements EntropyDecoder {
    * The frequencies of symbols in the current chunk.
    */
   private final int[] freqs;
-  /**
-   * The cumulative frequencies of symbols, used to determine the sub-range for each symbol.
-   */
-  private final long[] cumFreqs;
-  /**
-   * A mapping from frequency count to symbol, used for efficient decoding.
-   */
-  private short[] f2s; // mapping frequency -> symbol
+  private long[] f2s; // packed symbol, frequency and cumulative frequency
   /**
    * The input bitstream from which compressed data is read.
    */
@@ -140,13 +123,11 @@ public final class RangeDecoder implements EntropyDecoder {
       throw new IllegalArgumentException(
           "Range codec: The chunk size must be at most " + MAX_CHUNK_SIZE);
 
-    this.range = TOP_RANGE;
     this.bitstream = bitstream;
     this.chunkSize = chunkSize;
-    this.cumFreqs = new long[257];
     this.freqs = new int[256];
     this.alphabet = new int[256];
-    this.f2s = new short[0];
+    this.f2s = new long[0];
   }
 
   /**
@@ -155,7 +136,7 @@ public final class RangeDecoder implements EntropyDecoder {
    *
    * @param frequencies An array to store the decoded frequencies of symbols.
    * @return The size of the alphabet (number of unique symbols) in the chunk.
-   * @throws BitStreamException if the bitstream contains invalid data, such as incorrect Huffman
+   * @throws BitStreamException if the bitstream contains invalid data, such as incorrect range coding
    *         symbol, frequency size, or frequency value, or if the bitstream is corrupted.
    */
   protected int decodeHeader(int[] frequencies) {
@@ -163,11 +144,6 @@ public final class RangeDecoder implements EntropyDecoder {
 
     if (alphabetSize == 0)
       return 0;
-
-    if (alphabetSize != 256) {
-      for (int i = 0; i < 256; i++)
-        frequencies[i] = 0;
-    }
 
     final int logRange = (int) (8 + this.bitstream.readBits(3));
 
@@ -180,10 +156,7 @@ public final class RangeDecoder implements EntropyDecoder {
     this.shift = logRange;
     int sum = 0;
     final int chkSize = (alphabetSize >= 64) ? 8 : 6;
-    int llr = 3;
-
-    while (1 << llr <= logRange)
-      llr++;
+    final int llr = Global.log2(logRange) + 1;
 
     // Decode all frequencies (but the first one) by chunks of size 'inc'
     for (int i = 1; i < alphabetSize; i += chkSize) {
@@ -213,26 +186,26 @@ public final class RangeDecoder implements EntropyDecoder {
     }
 
     // Infer first frequency
-    if (scale <= sum) {
+    if (sum >= scale) {
       throw new BitStreamException(
-          "Invalid bitstream: incorrect frequency " + frequencies[this.alphabet[0]]
-              + " for symbol '" + this.alphabet[0] + "' in range decoder",
+          "Invalid bitstream: incorrect frequency sum " + sum + " in range decoder",
           BitStreamException.INVALID_STREAM);
     }
 
     frequencies[this.alphabet[0]] = scale - sum;
-    this.cumFreqs[0] = 0;
 
     if (this.f2s.length < scale)
-      this.f2s = new short[scale];
+      this.f2s = new long[scale];
 
-    // Create histogram of frequencies scaled to 'range' and reverse mapping
-    for (int i = 0; i < 256; i++) {
-      this.cumFreqs[i + 1] = this.cumFreqs[i] + frequencies[i];
-      final int base = (int) this.cumFreqs[i];
+    // Only symbols in the current alphabet have fresh frequencies.
+    int cumFreq = 0;
 
-      for (int j = frequencies[i] - 1; j >= 0; j--)
-        this.f2s[base + j] = (short) i;
+    for (int i = 0; i < alphabetSize; i++) {
+      final int symbol = this.alphabet[i];
+      final int freq = frequencies[symbol];
+      final long entry = ((long) symbol << 32) | ((long) freq << 16) | cumFreq;
+      Arrays.fill(this.f2s, cumFreq, cumFreq + freq, entry);
+      cumFreq += freq;
     }
 
     return alphabetSize;
@@ -278,12 +251,7 @@ public final class RangeDecoder implements EntropyDecoder {
         continue;
       }
 
-      this.range = TOP_RANGE;
-      this.low = 0;
-      this.code = this.bitstream.readBits(60);
-
-      for (int i = startChunk; i < endChunk; i++)
-        block[i] = this.decodeByte();
+      this.decodeChunk(block, startChunk, endChunk);
 
       startChunk = endChunk;
     }
@@ -291,39 +259,49 @@ public final class RangeDecoder implements EntropyDecoder {
     return count;
   }
 
-  /**
-   * Decodes a single byte from the bitstream. This method uses the current range, code, and
-   * frequency tables to determine the next symbol.
-   *
-   * @return The decoded byte.
-   */
-  protected byte decodeByte() {
-    // Compute next low and range
-    this.range >>>= this.shift;
-    final int count = (int) ((this.code - this.low) / this.range);
-    final int symbol = this.f2s[count];
-    final long cumFreq = this.cumFreqs[symbol];
-    final long freq = this.cumFreqs[symbol + 1] - cumFreq;
-    this.low += (cumFreq * this.range);
-    this.range *= freq;
+  private void decodeChunk(byte[] block, int start, int end) {
+    long range = TOP_RANGE;
+    long low = 0;
+    final InputBitStream bs = this.bitstream;
+    long code = bs.readBits(60);
+    final int shift = this.shift;
+    final int scale = 1 << shift;
+    final long[] table = this.f2s;
 
-    // If the left-most digits are the same throughout the range, read bits from
-    // bitstream
-    while (true) {
-      if (((this.low ^ (this.low + this.range)) & RANGE_MASK) != 0) {
-        if (this.range > BOTTOM_RANGE)
-          break;
+    for (int i = start; i < end; i++) {
+      range >>>= shift;
 
-        // Normalize
-        this.range = -this.low & BOTTOM_RANGE;
+      if (range == 0) {
+        throw new BitStreamException("Invalid bitstream: incorrect range in range decoder",
+            BitStreamException.INVALID_STREAM);
       }
 
-      this.code = (this.code << 28) | this.bitstream.readBits(28);
-      this.range <<= 28;
-      this.low <<= 28;
-    }
+      final long cum = Long.divideUnsigned(code - low, range);
 
-    return (byte) symbol;
+      if (Long.compareUnsigned(cum, scale) >= 0) {
+        throw new BitStreamException(
+            "Invalid bitstream: incorrect cumulative frequency in range decoder",
+            BitStreamException.INVALID_STREAM);
+      }
+
+      final long entry = table[(int) cum];
+      low += (entry & 0xFFFF) * range;
+      range *= (entry >>> 16) & 0xFFFF;
+      block[i] = (byte) (entry >>> 32);
+
+      while (true) {
+        if (((low ^ (low + range)) & RANGE_MASK) != 0) {
+          if (range > BOTTOM_RANGE)
+            break;
+
+          range = -low & BOTTOM_RANGE;
+        }
+
+        code = (code << 28) | bs.readBits(28);
+        range <<= 28;
+        low <<= 28;
+      }
+    }
   }
 
   /**
