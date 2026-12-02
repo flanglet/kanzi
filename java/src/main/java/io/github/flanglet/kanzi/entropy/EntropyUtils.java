@@ -209,31 +209,24 @@ public class EntropyUtils {
       return alphabetSize;
     }
 
-    if (delta < 0) {
-      delta += errThr;
-      freqs[idxMax] += errThr;
-    } else {
-      delta -= errThr;
-      freqs[idxMax] -= errThr;
-    }
+    final int inc = (delta < 0) ? 1 : -1;
+    freqs[idxMax] += inc * errThr;
+    delta = Math.abs(delta) - errThr;
 
-    // Slow path: spread error across frequencies
-    final int inc = (delta > 0) ? -1 : 1;
-    delta = Math.abs(delta);
-    int round = 0;
+    // Spread rounding error across the largest frequencies first.
+    final int floorFreq = (inc < 0) ? 1 : 0;
+    int minFreq = Math.max(freqs[idxMax] >>> 1, 2);
 
-    while ((++round < 6) && (delta > 0)) {
+    while (delta > 0) {
       int adjustments = 0;
 
       for (int i = 0; i < alphabetSize; i++) {
         final int idx = alphabet[i];
 
-        // Skip small frequencies to avoid big distortion
-        // Do not zero out frequencies
-        if (freqs[idx] <= 2)
+        // Never decrement a present symbol below 1.
+        if (freqs[idx] <= minFreq)
           continue;
 
-        // Adjust frequency
         freqs[idx] += inc;
         adjustments++;
         delta--;
@@ -242,11 +235,12 @@ public class EntropyUtils {
           break;
       }
 
-      if (adjustments == 0)
+      if (minFreq > floorFreq)
+        minFreq = Math.max(minFreq >>> 1, floorFreq);
+      else if (adjustments == 0)
         break;
     }
 
-    freqs[idxMax] = Math.max(freqs[idxMax] - delta, 1);
     return alphabetSize;
   }
 
