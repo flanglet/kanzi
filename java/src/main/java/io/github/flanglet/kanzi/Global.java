@@ -284,41 +284,65 @@ public class Global {
       freqs[i + 7] = 0;
     }
 
+    final int length = end - start;
+
     if (withTotal == true)
-      freqs[256] = end - start;
+      freqs[256] = length;
 
-    int[] f0 = new int[256];
-    int[] f1 = new int[256];
-    int[] f2 = new int[256];
-    int[] f3 = new int[256];
-    final int end16 = start + ((end - start) & -16);
+    if (length <= 0)
+      return;
 
-    for (int i = start; i < end16;) {
-      f0[block[i] & 0xFF]++;
-      f1[block[i + 1] & 0xFF]++;
-      f2[block[i + 2] & 0xFF]++;
-      f3[block[i + 3] & 0xFF]++;
-      f0[block[i + 4] & 0xFF]++;
-      f1[block[i + 5] & 0xFF]++;
-      f2[block[i + 6] & 0xFF]++;
-      f3[block[i + 7] & 0xFF]++;
-      i += 8;
-      f0[block[i] & 0xFF]++;
-      f1[block[i + 1] & 0xFF]++;
-      f2[block[i + 2] & 0xFF]++;
-      f3[block[i + 3] & 0xFF]++;
-      f0[block[i + 4] & 0xFF]++;
-      f1[block[i + 5] & 0xFF]++;
-      f2[block[i + 6] & 0xFF]++;
-      f3[block[i + 7] & 0xFF]++;
-      i += 8;
+    if (length < 512) {
+      for (int i = start; i < end; i++)
+        freqs[block[i] & 0xFF]++;
+
+      return;
     }
 
-    for (int i = end16; i < end; i++)
-      freqs[block[i] & 0xFF]++;
+    // 16 independent 16-bit lanes per symbol (8 KiB flat array) avoid store-to-load
+    // forwarding stalls on repeated bytes; 512 KiB stripes keep counts <= 32767.
+    final int stripe = 524272;
+    final char[] f = new char[256 * 16];
+    int p = start;
 
-    for (int i = 0; i < 256; i++)
-      freqs[i] += (f0[i] + f1[i] + f2[i] + f3[i]);
+    while (p + 16 <= end) {
+      if (p > start)
+        java.util.Arrays.fill(f, (char) 0);
+
+      final int rem = end - p;
+      final int cur = (rem < stripe) ? (rem & -16) : stripe;
+      final int end16 = p + cur;
+
+      for (; p < end16; p += 16) {
+        f[((block[p] & 0xFF) << 4)]++;
+        f[((block[p + 1] & 0xFF) << 4) | 1]++;
+        f[((block[p + 2] & 0xFF) << 4) | 2]++;
+        f[((block[p + 3] & 0xFF) << 4) | 3]++;
+        f[((block[p + 4] & 0xFF) << 4) | 4]++;
+        f[((block[p + 5] & 0xFF) << 4) | 5]++;
+        f[((block[p + 6] & 0xFF) << 4) | 6]++;
+        f[((block[p + 7] & 0xFF) << 4) | 7]++;
+        f[((block[p + 8] & 0xFF) << 4) | 8]++;
+        f[((block[p + 9] & 0xFF) << 4) | 9]++;
+        f[((block[p + 10] & 0xFF) << 4) | 10]++;
+        f[((block[p + 11] & 0xFF) << 4) | 11]++;
+        f[((block[p + 12] & 0xFF) << 4) | 12]++;
+        f[((block[p + 13] & 0xFF) << 4) | 13]++;
+        f[((block[p + 14] & 0xFF) << 4) | 14]++;
+        f[((block[p + 15] & 0xFF) << 4) | 15]++;
+      }
+
+      for (int i = 0; i < 256; i++) {
+        final int base = i << 4;
+        freqs[i] += f[base] + f[base + 1] + f[base + 2] + f[base + 3]
+            + f[base + 4] + f[base + 5] + f[base + 6] + f[base + 7]
+            + f[base + 8] + f[base + 9] + f[base + 10] + f[base + 11]
+            + f[base + 12] + f[base + 13] + f[base + 14] + f[base + 15];
+      }
+    }
+
+    for (; p < end; p++)
+      freqs[block[p] & 0xFF]++;
   }
 
 
@@ -347,15 +371,48 @@ public class Global {
     int n3 = start + 3 * quarter;
 
     if (withTotal == true) {
-      if (end - start < 32) {
-        int prv = 0;
+      if (end - start < 4096) {
+        if (end - start < 32) {
+          int prv = 0;
 
-        for (int i = start; i < end; i++) {
-          freqs[prv][block[i] & 0xFF]++;
-          freqs[prv][256]++;
-          prv = block[i] & 0xFF;
+          for (int i = start; i < end; i++) {
+            freqs[prv][block[i] & 0xFF]++;
+            freqs[prv][256]++;
+            prv = block[i] & 0xFF;
+          }
+        } else {
+          int prv0 = 0;
+          int prv1 = block[n1 - 1] & 0xFF;
+          int prv2 = block[n2 - 1] & 0xFF;
+          int prv3 = block[n3 - 1] & 0xFF;
+
+          for (; n0 < start + quarter; n0++, n1++, n2++, n3++) {
+            final int cur0 = block[n0] & 0xFF;
+            final int cur1 = block[n1] & 0xFF;
+            final int cur2 = block[n2] & 0xFF;
+            final int cur3 = block[n3] & 0xFF;
+            freqs[prv0][cur0]++;
+            freqs[prv0][256]++;
+            freqs[prv1][cur1]++;
+            freqs[prv1][256]++;
+            freqs[prv2][cur2]++;
+            freqs[prv2][256]++;
+            freqs[prv3][cur3]++;
+            freqs[prv3][256]++;
+            prv0 = cur0;
+            prv1 = cur1;
+            prv2 = cur2;
+            prv3 = cur3;
+          }
+
+          for (; n3 < end; n3++) {
+            freqs[prv3][block[n3] & 0xFF]++;
+            freqs[prv3][256]++;
+            prv3 = block[n3] & 0xFF;
+          }
         }
       } else {
+        // Defer row totals to a sequential pass to halve L2 RMWs in the hot loop
         int prv0 = 0;
         int prv1 = block[n1 - 1] & 0xFF;
         int prv2 = block[n2 - 1] & 0xFF;
@@ -367,13 +424,9 @@ public class Global {
           final int cur2 = block[n2] & 0xFF;
           final int cur3 = block[n3] & 0xFF;
           freqs[prv0][cur0]++;
-          freqs[prv0][256]++;
           freqs[prv1][cur1]++;
-          freqs[prv1][256]++;
           freqs[prv2][cur2]++;
-          freqs[prv2][256]++;
           freqs[prv3][cur3]++;
-          freqs[prv3][256]++;
           prv0 = cur0;
           prv1 = cur1;
           prv2 = cur2;
@@ -382,8 +435,17 @@ public class Global {
 
         for (; n3 < end; n3++) {
           freqs[prv3][block[n3] & 0xFF]++;
-          freqs[prv3][256]++;
           prv3 = block[n3] & 0xFF;
+        }
+
+        for (int k = 0; k < 256; k++) {
+          final int[] row = freqs[k];
+          int sum = 0;
+
+          for (int i = 0; i < 256; i++)
+            sum += row[i];
+
+          row[256] = sum;
         }
       }
     } else // no total
