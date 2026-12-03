@@ -328,8 +328,7 @@ public class ANSRangeEncoder implements EntropyEncoder {
     // Compute next ANS state
     // C(s,x) = M floor(x/q_s) + mod(x,q_s) + b_s where b_s = q_0 + ... + q_{s-1}
     // st = ((st / freq) << lr) + (st % freq) + cumFreq[prv];
-    final int high = (int) ((st * Integer.toUnsignedLong(sym.invFreq)) >>> 32);
-    final int q = high >>> sym.invShift;
+    final int q = (int) ((st * Integer.toUnsignedLong(sym.invFreq)) >>> sym.invShift);
     return st + sym.bias + q * sym.cmplFreq;
   }
 
@@ -352,24 +351,12 @@ public class ANSRangeEncoder implements EntropyEncoder {
       this.buffer[n--] = block[i];
 
     final int[] idx = new int[] {n};
+    final Symbol[][] symbols = this.symbols;
 
     if (this.order == 0) {
-      final Symbol[] symb = this.symbols[0];
+      final Symbol[] symb = symbols[0];
 
-      int i = end4 - 1;
-
-      for (; i >= start + 7; i -= 8) {
-        st0 = encodeSymbol(idx, st0, symb[block[i] & 0xFF]);
-        st1 = encodeSymbol(idx, st1, symb[block[i - 1] & 0xFF]);
-        st2 = encodeSymbol(idx, st2, symb[block[i - 2] & 0xFF]);
-        st3 = encodeSymbol(idx, st3, symb[block[i - 3] & 0xFF]);
-        st0 = encodeSymbol(idx, st0, symb[block[i - 4] & 0xFF]);
-        st1 = encodeSymbol(idx, st1, symb[block[i - 5] & 0xFF]);
-        st2 = encodeSymbol(idx, st2, symb[block[i - 6] & 0xFF]);
-        st3 = encodeSymbol(idx, st3, symb[block[i - 7] & 0xFF]);
-      }
-
-      for (; i > start; i -= 4) {
+      for (int i = end4 - 1; i > start; i -= 4) {
         st0 = encodeSymbol(idx, st0, symb[block[i] & 0xFF]);
         st1 = encodeSymbol(idx, st1, symb[block[i - 1] & 0xFF]);
         st2 = encodeSymbol(idx, st2, symb[block[i - 2] & 0xFF]);
@@ -388,13 +375,13 @@ public class ANSRangeEncoder implements EntropyEncoder {
 
       for (; i0 >= start; i0--, i1--, i2--, i3--) {
         final int cur0 = block[i0] & 0xFF;
-        st0 = encodeSymbol(idx, st0, this.symbols[cur0][prv0]);
+        st0 = encodeSymbol(idx, st0, symbols[cur0][prv0]);
         final int cur1 = block[i1] & 0xFF;
-        st1 = encodeSymbol(idx, st1, this.symbols[cur1][prv1]);
+        st1 = encodeSymbol(idx, st1, symbols[cur1][prv1]);
         final int cur2 = block[i2] & 0xFF;
-        st2 = encodeSymbol(idx, st2, this.symbols[cur2][prv2]);
+        st2 = encodeSymbol(idx, st2, symbols[cur2][prv2]);
         final int cur3 = block[i3] & 0xFF;
-        st3 = encodeSymbol(idx, st3, this.symbols[cur3][prv3]);
+        st3 = encodeSymbol(idx, st3, symbols[cur3][prv3]);
         prv0 = cur0;
         prv1 = cur1;
         prv2 = cur2;
@@ -402,10 +389,10 @@ public class ANSRangeEncoder implements EntropyEncoder {
       }
 
       // Last symbols
-      st0 = encodeSymbol(idx, st0, this.symbols[0][prv0]);
-      st1 = encodeSymbol(idx, st1, this.symbols[0][prv1]);
-      st2 = encodeSymbol(idx, st2, this.symbols[0][prv2]);
-      st3 = encodeSymbol(idx, st3, this.symbols[0][prv3]);
+      st0 = encodeSymbol(idx, st0, symbols[0][prv0]);
+      st1 = encodeSymbol(idx, st1, symbols[0][prv1]);
+      st2 = encodeSymbol(idx, st2, symbols[0][prv2]);
+      st3 = encodeSymbol(idx, st3, symbols[0][prv3]);
     }
 
     n = idx[0];
@@ -480,7 +467,7 @@ public class ANSRangeEncoder implements EntropyEncoder {
     int invFreq; // Unsigned fixed-point reciprocal frequency
     int bias;
     short cmplFreq; // Complement of frequency: (1 << logRange) - freq
-    short invShift; // Reciprocal shift minus 32
+    short invShift; // Reciprocal shift
 
     /**
      * Resets the symbol's encoding parameters.
@@ -499,14 +486,14 @@ public class ANSRangeEncoder implements EntropyEncoder {
 
       if (freq < 2) {
         this.invFreq = 0xFFFFFFFF;
-        this.invShift = 0;
+        this.invShift = 32;
         this.bias = cumFreq + (1 << logRange) - 1;
       } else {
         final int shift = Integer.SIZE - Integer.numberOfLeadingZeros(freq - 1);
 
         // Alverson, "Integer Division using reciprocals"
         this.invFreq = (int) (((1L << (shift + 31)) + freq - 1) / freq);
-        this.invShift = (short) (shift - 1);
+        this.invShift = (short) (shift + 31);
         this.bias = cumFreq;
       }
     }

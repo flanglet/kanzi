@@ -23,6 +23,7 @@ import java.util.Map;
 import io.github.flanglet.kanzi.BitStreamException;
 import io.github.flanglet.kanzi.EntropyDecoder;
 import io.github.flanglet.kanzi.InputBitStream;
+import io.github.flanglet.kanzi.Memory;
 
 /**
  * Implementation of an Asymmetric Numeral System decoder.
@@ -38,6 +39,7 @@ public class ANSRangeDecoder implements EntropyDecoder {
   private static final int MIN_CHUNK_SIZE = 1024;
   private static final int MAX_CHUNK_SIZE = 1 << 27; // 8*MAX_CHUNK_SIZE must not overflow
   private static final int ANS_DECODE_CHECK_INTERVAL = 128;
+  private static final int ANS_PACKED_MIN_CHUNK_SIZE = 1 << 20;
   private static final int ANS_PAYLOAD_GUARD = 2 * ANS_DECODE_CHECK_INTERVAL + 2;
 
   private final InputBitStream bitstream;
@@ -46,6 +48,8 @@ public class ANSRangeDecoder implements EntropyDecoder {
   private final Symbol[][] symbols;
   private final boolean[] emptyContexts;
   private int[] packed;
+  private boolean[] packedEmptyContexts;
+  private boolean usePackedOrder1;
   private byte[] buffer;
   private final int chunkSize;
   private final int order;
@@ -219,6 +223,7 @@ public class ANSRangeDecoder implements EntropyDecoder {
 
     while (startChunk < end) {
       final int endChunk = Math.min(startChunk + sizeChunk, end);
+      this.usePackedOrder1 = (this.order == 1) && (endChunk - startChunk >= ANS_PACKED_MIN_CHUNK_SIZE);
       final int alphabetSize = this.decodeHeader(this.freqs, alphabet);
 
       if (alphabetSize == 0)
@@ -497,7 +502,53 @@ public class ANSRangeDecoder implements EntropyDecoder {
       for (int batch = 0; batch < quarter; batch += ANS_DECODE_CHECK_INTERVAL >> 2) {
         final int endBatch = Math.min(batch + (ANS_DECODE_CHECK_INTERVAL >> 2), quarter);
 
-        if (this.logRange == 11) {
+        if ((this.logRange == 11) && this.usePackedOrder1) {
+          final int[] packed = this.packed;
+          final byte[] buffer = this.buffer;
+          int pos = idx[0];
+
+          for (; i0 < start + endBatch; i0++, i1++, i2++, i3++) {
+            final int e3 = packed[(prv3 << 11) + (st3 & 2047)];
+            final int e2 = packed[(prv2 << 11) + (st2 & 2047)];
+            final int e1 = packed[(prv1 << 11) + (st1 & 2047)];
+            final int e0 = packed[(prv0 << 11) + (st0 & 2047)];
+            st3 = (e3 >>> 19) * (st3 >>> 11) + (e3 & 2047);
+            st2 = (e2 >>> 19) * (st2 >>> 11) + (e2 & 2047);
+            st1 = (e1 >>> 19) * (st1 >>> 11) + (e1 & 2047);
+            st0 = (e0 >>> 19) * (st0 >>> 11) + (e0 & 2047);
+
+            if (st3 < ANS_TOP) {
+              st3 = (st3 << 16) | Memory.BigEndian.readInt16(buffer, pos);
+              pos += 2;
+            }
+
+            if (st2 < ANS_TOP) {
+              st2 = (st2 << 16) | Memory.BigEndian.readInt16(buffer, pos);
+              pos += 2;
+            }
+
+            if (st1 < ANS_TOP) {
+              st1 = (st1 << 16) | Memory.BigEndian.readInt16(buffer, pos);
+              pos += 2;
+            }
+
+            if (st0 < ANS_TOP) {
+              st0 = (st0 << 16) | Memory.BigEndian.readInt16(buffer, pos);
+              pos += 2;
+            }
+
+            prv3 = (e3 >>> 11) & 0xFF;
+            block[i3] = (byte) prv3;
+            prv2 = (e2 >>> 11) & 0xFF;
+            block[i2] = (byte) prv2;
+            prv1 = (e1 >>> 11) & 0xFF;
+            block[i1] = (byte) prv1;
+            prv0 = (e0 >>> 11) & 0xFF;
+            block[i0] = (byte) prv0;
+          }
+
+          idx[0] = pos;
+        } else if (this.logRange == 11) {
           for (; i0 < start + endBatch; i0++, i1++, i2++, i3++) {
             final int cur3 = this.f2s[prv3][st3 & 2047] & 0xFF;
             block[i3] = (byte) cur3;
@@ -581,10 +632,15 @@ public class ANSRangeDecoder implements EntropyDecoder {
     int res = 0;
     final int dim = 255 * this.order + 1;
     final int scale = 1 << this.logRange;
-    final boolean packed = (this.order == 0) && (this.logRange == 12) && (this.bsVersion != 1);
+    final boolean packed = (this.bsVersion != 1) && (((this.order == 0) && (this.logRange == 12))
+        || (this.usePackedOrder1 && (this.logRange == 11)));
 
-    if (packed && (this.packed == null))
-      this.packed = new int[1 << 12];
+    if (packed && (this.packed == null)) {
+      this.packed = new int[dim * scale];
+
+      if (this.order == 1)
+        this.packedEmptyContexts = new boolean[dim];
+    }
 
     for (int k = 0; k < dim; k++) {
       int alphabetSize = EntropyUtils.decodeAlphabet(this.bitstream, alphabet);
@@ -594,8 +650,18 @@ public class ANSRangeDecoder implements EntropyDecoder {
           throw new BitStreamException("Invalid bitstream: missing ANS1 context 0",
               BitStreamException.INVALID_STREAM);
 
-        if ((this.order == 1) && !this.emptyContexts[k]) {
-          // Empty ANS1 alphabets implicitly model the singleton {0}.
+        // Empty ANS1 alphabets implicitly model the singleton {0}.
+        if (packed && (this.order == 1)) {
+          if (!this.packedEmptyContexts[k]) {
+            final int base = k * scale;
+            final int entry = (scale - 1) << 19;
+
+            for (int j = 0; j < scale; j++)
+              this.packed[base + j] = entry + j;
+
+            this.packedEmptyContexts[k] = true;
+          }
+        } else if ((this.order == 1) && !this.emptyContexts[k]) {
           if (this.f2s[k].length < scale)
             this.f2s[k] = new byte[scale];
 
@@ -666,12 +732,14 @@ public class ANSRangeDecoder implements EntropyDecoder {
         final int freqSym = f[symbol];
 
         if (packed) {
-          // Store symbol, frequency, and slot offset in one 32-bit table entry.
           final int freq = Math.min(freqSym, scale - 1);
-          final int entry = (symbol << 24) | (freq << 12);
+          // ANS0 packs symbol, frequency, offset. ANS1 packs frequency, symbol, offset.
+          final int entry = (this.order == 0) ? (symbol << 24) | (freq << 12)
+              : (freq << 19) | (symbol << 11);
+          final int base = k * scale + sum;
 
           for (int j = 0; j < freqSym; j++)
-            this.packed[sum + j] = entry | j;
+            this.packed[base + j] = entry + j;
         } else {
           Arrays.fill(freq2sym, sum, sum + freqSym, (byte) symbol);
           symb[symbol].reset(sum, freqSym, this.logRange);
@@ -680,7 +748,10 @@ public class ANSRangeDecoder implements EntropyDecoder {
         sum += freqSym;
       }
 
-      this.emptyContexts[k] = false;
+      if (packed && (this.order == 1))
+        this.packedEmptyContexts[k] = false;
+      else if (!packed)
+        this.emptyContexts[k] = false;
 
       res += alphabetSize;
     }
