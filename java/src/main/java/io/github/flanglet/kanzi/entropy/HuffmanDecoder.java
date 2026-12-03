@@ -46,6 +46,9 @@ public class HuffmanDecoder implements EntropyDecoder {
    */
   private static final int TABLE_MASK_V4 = (1 << HuffmanCommon.MAX_SYMBOL_SIZE_V4) - 1;
 
+  private static final int LOOKUP_SHIFT = 64 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
+  private static final int FRAGMENT_GUARD_BYTES = 8;
+
   private final InputBitStream bitstream;
   private final int[] codes;
   private final int[] alphabet;
@@ -379,9 +382,6 @@ public class HuffmanDecoder implements EntropyDecoder {
    * @return The number of bytes decoded, or -1 if an error occurs.
    */
   private int decodeV6(byte[] block, int blkptr, int count) {
-    if (this.buffer.length < 2 * this.chunkSize)
-      this.buffer = new byte[2 * this.chunkSize];
-
     int startChunk = blkptr;
     final int end = blkptr + count;
 
@@ -436,170 +436,128 @@ public class HuffmanDecoder implements EntropyDecoder {
     final int szBits2 = EntropyUtils.readVarInt(this.bitstream);
     final int szBits3 = EntropyUtils.readVarInt(this.bitstream);
 
-    if ((szBits0 < 0) || (szBits1 < 0) || (szBits2 < 0) || (szBits3 < 0))
+    final int szFrag = count >>> 2;
+    final int maxBits = szFrag * HuffmanCommon.MAX_SYMBOL_SIZE_V4;
+
+    if ((szBits0 < szFrag) || (szBits1 < szFrag) || (szBits2 < szFrag) || (szBits3 < szFrag)
+        || (szBits0 > maxBits) || (szBits1 > maxBits) || (szBits2 > maxBits) || (szBits3 > maxBits))
       return false;
 
-    for (int i = 0; i < this.buffer.length; i++)
-      this.buffer[i] = 0;
+    final int stride = ((maxBits + 7) >>> 3) + FRAGMENT_GUARD_BYTES;
 
-    final int stride = this.buffer.length / 4;
-    final int base0 = 0 * stride;
-    final int base1 = 1 * stride;
+    if (this.buffer.length < 4 * stride)
+      this.buffer = new byte[4 * stride];
+
+    final int base0 = 0;
+    final int base1 = stride;
     final int base2 = 2 * stride;
     final int base3 = 3 * stride;
-    int idx0 = base0;
-    int idx1 = base1;
-    int idx2 = base2;
-    int idx3 = base3;
+    this.readFragment(base0, szBits0);
+    this.readFragment(base1, szBits1);
+    this.readFragment(base2, szBits2);
+    this.readFragment(base3, szBits3);
 
-    // Read all compressed data from bitstream
-    this.bitstream.readBits(this.buffer, idx0, szBits0);
-    this.bitstream.readBits(this.buffer, idx1, szBits1);
-    this.bitstream.readBits(this.buffer, idx2, szBits2);
-    this.bitstream.readBits(this.buffer, idx3, szBits3);
-
-    // State variables for each of the four parallel streams
-    long state0 = 0, state1 = 0, state2 = 0, state3 = 0; // bits read from bitstream
-    int bits0 = 0, bits1 = 0, bits2 = 0, bits3 = 0; // number of available bits in state
-
-    final int szFrag = count / 4;
-    int blockIdx0 = blkptr + 0 * szFrag;
-    int blockIdx1 = blkptr + 1 * szFrag;
-    int blockIdx2 = blkptr + 2 * szFrag;
-    int blockIdx3 = blkptr + 3 * szFrag;
+    final byte[] buffer = this.buffer;
+    final short[] table = this.table;
+    final int dst0 = blkptr;
+    final int dst1 = blkptr + szFrag;
+    final int dst2 = blkptr + 2 * szFrag;
+    final int dst3 = blkptr + 3 * szFrag;
+    int bitPos0 = 0, bitPos1 = 0, bitPos2 = 0, bitPos3 = 0;
     int n = 0;
 
-    while (n < szFrag - 4) {
-      // Fill 64 bits of state from the bitstream for each stream
-      final int shift0 = (56 - bits0) & -8;
-      final int shift1 = (56 - bits1) & -8;
-      final int shift2 = (56 - bits2) & -8;
-      final int shift3 = (56 - bits3) & -8;
-      state0 = (state0 << shift0)
-          | (Memory.BigEndian.readLong64(this.buffer, idx0) >>> (63 - shift0) >>> 1); // handle
-                                                                                      // shift = 0
-      state1 = (state1 << shift1)
-          | (Memory.BigEndian.readLong64(this.buffer, idx1) >>> (63 - shift1) >>> 1); // handle
-                                                                                      // shift = 0
-      state2 = (state2 << shift2)
-          | (Memory.BigEndian.readLong64(this.buffer, idx2) >>> (63 - shift2) >>> 1); // handle
-                                                                                      // shift = 0
-      state3 = (state3 << shift3)
-          | (Memory.BigEndian.readLong64(this.buffer, idx3) >>> (63 - shift3) >>> 1); // handle
-                                                                                      // shift = 0
-      int bs0 = bits0 + shift0 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      int bs1 = bits1 + shift1 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      int bs2 = bits2 + shift2 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      int bs3 = bits3 + shift3 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      idx0 += (shift0 >>> 3);
-      idx1 += (shift1 >>> 3);
-      idx2 += (shift2 >>> 3);
-      idx3 += (shift3 >>> 3);
+    // Load an MSB-aligned window per fragment. At least 57 bits fit in each window.
+    while (n <= szFrag - 4) {
+      long state0 = Memory.BigEndian.readLong64(buffer, base0 + (bitPos0 >>> 3))
+          << (bitPos0 & 7);
+      long state1 = Memory.BigEndian.readLong64(buffer, base1 + (bitPos1 >>> 3))
+          << (bitPos1 & 7);
+      long state2 = Memory.BigEndian.readLong64(buffer, base2 + (bitPos2 >>> 3))
+          << (bitPos2 & 7);
+      long state3 = Memory.BigEndian.readLong64(buffer, base3 + (bitPos3 >>> 3))
+          << (bitPos3 & 7);
 
-      // Decompress 4 symbols per stream
-      final int val00 = this.table[(int) (state0 >> bs0) & TABLE_MASK_V4];
-      bs0 -= (val00 >>> 8);
-      final int val10 = this.table[(int) (state1 >> bs1) & TABLE_MASK_V4];
-      bs1 -= (val10 >>> 8);
-      final int val20 = this.table[(int) (state2 >> bs2) & TABLE_MASK_V4];
-      bs2 -= (val20 >>> 8);
-      final int val30 = this.table[(int) (state3 >> bs3) & TABLE_MASK_V4];
-      bs3 -= (val30 >>> 8);
-      final int val01 = this.table[(int) (state0 >> bs0) & TABLE_MASK_V4];
-      bs0 -= (val01 >>> 8);
-      final int val11 = this.table[(int) (state1 >> bs1) & TABLE_MASK_V4];
-      bs1 -= (val11 >>> 8);
-      final int val21 = this.table[(int) (state2 >> bs2) & TABLE_MASK_V4];
-      bs2 -= (val21 >>> 8);
-      final int val31 = this.table[(int) (state3 >> bs3) & TABLE_MASK_V4];
-      bs3 -= (val31 >>> 8);
-      final int val02 = this.table[(int) (state0 >> bs0) & TABLE_MASK_V4];
-      bs0 -= (val02 >>> 8);
-      final int val12 = this.table[(int) (state1 >> bs1) & TABLE_MASK_V4];
-      bs1 -= (val12 >>> 8);
-      final int val22 = this.table[(int) (state2 >> bs2) & TABLE_MASK_V4];
-      bs2 -= (val22 >>> 8);
-      final int val32 = this.table[(int) (state3 >> bs3) & TABLE_MASK_V4];
-      bs3 -= (val32 >>> 8);
-      final int val03 = this.table[(int) (state0 >> bs0) & TABLE_MASK_V4];
-      bs0 -= (val03 >>> 8);
-      final int val13 = this.table[(int) (state1 >> bs1) & TABLE_MASK_V4];
-      bs1 -= (val13 >>> 8);
-      final int val23 = this.table[(int) (state2 >> bs2) & TABLE_MASK_V4];
-      bs2 -= (val23 >>> 8);
-      final int val33 = this.table[(int) (state3 >> bs3) & TABLE_MASK_V4];
-      bs3 -= (val33 >>> 8);
+      final int v00 = table[(int) (state0 >>> LOOKUP_SHIFT)];
+      final int v10 = table[(int) (state1 >>> LOOKUP_SHIFT)];
+      final int v20 = table[(int) (state2 >>> LOOKUP_SHIFT)];
+      final int v30 = table[(int) (state3 >>> LOOKUP_SHIFT)];
+      state0 <<= v00 >>> 8;
+      state1 <<= v10 >>> 8;
+      state2 <<= v20 >>> 8;
+      state3 <<= v30 >>> 8;
 
-      bits0 = bs0 + HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      bits1 = bs1 + HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      bits2 = bs2 + HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-      bits3 = bs3 + HuffmanCommon.MAX_SYMBOL_SIZE_V4;
+      final int v01 = table[(int) (state0 >>> LOOKUP_SHIFT)];
+      final int v11 = table[(int) (state1 >>> LOOKUP_SHIFT)];
+      final int v21 = table[(int) (state2 >>> LOOKUP_SHIFT)];
+      final int v31 = table[(int) (state3 >>> LOOKUP_SHIFT)];
+      state0 <<= v01 >>> 8;
+      state1 <<= v11 >>> 8;
+      state2 <<= v21 >>> 8;
+      state3 <<= v31 >>> 8;
 
-      block[blockIdx0 + 0] = (byte) val00;
-      block[blockIdx1 + 0] = (byte) val10;
-      block[blockIdx2 + 0] = (byte) val20;
-      block[blockIdx3 + 0] = (byte) val30;
-      block[blockIdx0 + 1] = (byte) val01;
-      block[blockIdx1 + 1] = (byte) val11;
-      block[blockIdx2 + 1] = (byte) val21;
-      block[blockIdx3 + 1] = (byte) val31;
-      block[blockIdx0 + 2] = (byte) val02;
-      block[blockIdx1 + 2] = (byte) val12;
-      block[blockIdx2 + 2] = (byte) val22;
-      block[blockIdx3 + 2] = (byte) val32;
-      block[blockIdx0 + 3] = (byte) val03;
-      block[blockIdx1 + 3] = (byte) val13;
-      block[blockIdx2 + 3] = (byte) val23;
-      block[blockIdx3 + 3] = (byte) val33;
+      final int v02 = table[(int) (state0 >>> LOOKUP_SHIFT)];
+      final int v12 = table[(int) (state1 >>> LOOKUP_SHIFT)];
+      final int v22 = table[(int) (state2 >>> LOOKUP_SHIFT)];
+      final int v32 = table[(int) (state3 >>> LOOKUP_SHIFT)];
+      state0 <<= v02 >>> 8;
+      state1 <<= v12 >>> 8;
+      state2 <<= v22 >>> 8;
+      state3 <<= v32 >>> 8;
+
+      final int v03 = table[(int) (state0 >>> LOOKUP_SHIFT)];
+      final int v13 = table[(int) (state1 >>> LOOKUP_SHIFT)];
+      final int v23 = table[(int) (state2 >>> LOOKUP_SHIFT)];
+      final int v33 = table[(int) (state3 >>> LOOKUP_SHIFT)];
+
+      Memory.LittleEndian.writeInt32(block, dst0 + n, (v00 & 0xFF)
+          | ((v01 & 0xFF) << 8) | ((v02 & 0xFF) << 16) | (v03 << 24));
+      bitPos0 += (v00 >>> 8) + (v01 >>> 8) + (v02 >>> 8) + (v03 >>> 8);
+      Memory.LittleEndian.writeInt32(block, dst1 + n, (v10 & 0xFF)
+          | ((v11 & 0xFF) << 8) | ((v12 & 0xFF) << 16) | (v13 << 24));
+      bitPos1 += (v10 >>> 8) + (v11 >>> 8) + (v12 >>> 8) + (v13 >>> 8);
+      Memory.LittleEndian.writeInt32(block, dst2 + n, (v20 & 0xFF)
+          | ((v21 & 0xFF) << 8) | ((v22 & 0xFF) << 16) | (v23 << 24));
+      bitPos2 += (v20 >>> 8) + (v21 >>> 8) + (v22 >>> 8) + (v23 >>> 8);
+      Memory.LittleEndian.writeInt32(block, dst3 + n, (v30 & 0xFF)
+          | ((v31 & 0xFF) << 8) | ((v32 & 0xFF) << 16) | (v33 << 24));
+      bitPos3 += (v30 >>> 8) + (v31 >>> 8) + (v32 >>> 8) + (v33 >>> 8);
       n += 4;
-      blockIdx0 += 4;
-      blockIdx1 += 4;
-      blockIdx2 += 4;
-      blockIdx3 += 4;
     }
 
-    // Fill 64 bits of state from the bitstream for each stream
-    final int shift0 = (56 - bits0) & -8;
-    final int shift1 = (56 - bits1) & -8;
-    final int shift2 = (56 - bits2) & -8;
-    final int shift3 = (56 - bits3) & -8;
-    state0 = (state0 << shift0)
-        | (Memory.BigEndian.readLong64(this.buffer, idx0) >>> (63 - shift0) >>> 1); // handle shift
-                                                                                    // = 0
-    state1 = (state1 << shift1)
-        | (Memory.BigEndian.readLong64(this.buffer, idx1) >>> (63 - shift1) >>> 1); // handle shift
-                                                                                    // = 0
-    state2 = (state2 << shift2)
-        | (Memory.BigEndian.readLong64(this.buffer, idx2) >>> (63 - shift2) >>> 1); // handle shift
-                                                                                    // = 0
-    state3 = (state3 << shift3)
-        | (Memory.BigEndian.readLong64(this.buffer, idx3) >>> (63 - shift3) >>> 1); // handle shift
-                                                                                    // = 0
-    int bs0 = bits0 + shift0 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-    int bs1 = bits1 + shift1 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-    int bs2 = bits2 + shift2 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-    int bs3 = bits3 + shift3 - HuffmanCommon.MAX_SYMBOL_SIZE_V4;
-    idx0 += (shift0 >>> 3);
-    idx1 += (shift1 >>> 3);
-    idx2 += (shift2 >>> 3);
-    idx3 += (shift3 >>> 3);
+    if (n < szFrag) {
+      long state0 = Memory.BigEndian.readLong64(buffer, base0 + (bitPos0 >>> 3))
+          << (bitPos0 & 7);
+      long state1 = Memory.BigEndian.readLong64(buffer, base1 + (bitPos1 >>> 3))
+          << (bitPos1 & 7);
+      long state2 = Memory.BigEndian.readLong64(buffer, base2 + (bitPos2 >>> 3))
+          << (bitPos2 & 7);
+      long state3 = Memory.BigEndian.readLong64(buffer, base3 + (bitPos3 >>> 3))
+          << (bitPos3 & 7);
 
-    while (n < szFrag) {
-      // Decompress 1 symbol per stream
-      final int val0 = this.table[(int) (state0 >> bs0) & TABLE_MASK_V4];
-      bs0 -= (val0 >>> 8);
-      final int val1 = this.table[(int) (state1 >> bs1) & TABLE_MASK_V4];
-      bs1 -= (val1 >>> 8);
-      final int val2 = this.table[(int) (state2 >> bs2) & TABLE_MASK_V4];
-      bs2 -= (val2 >>> 8);
-      final int val3 = this.table[(int) (state3 >> bs3) & TABLE_MASK_V4];
-      bs3 -= (val3 >>> 8);
+      while (n < szFrag) {
+        final int v0 = table[(int) (state0 >>> LOOKUP_SHIFT)];
+        final int len0 = v0 >>> 8;
+        final int v1 = table[(int) (state1 >>> LOOKUP_SHIFT)];
+        final int len1 = v1 >>> 8;
+        final int v2 = table[(int) (state2 >>> LOOKUP_SHIFT)];
+        final int len2 = v2 >>> 8;
+        final int v3 = table[(int) (state3 >>> LOOKUP_SHIFT)];
+        final int len3 = v3 >>> 8;
 
-      block[blockIdx0++] = (byte) val0;
-      block[blockIdx1++] = (byte) val1;
-      block[blockIdx2++] = (byte) val2;
-      block[blockIdx3++] = (byte) val3;
-      n++;
+        state0 <<= len0;
+        bitPos0 += len0;
+        block[dst0 + n] = (byte) v0;
+        state1 <<= len1;
+        bitPos1 += len1;
+        block[dst1 + n] = (byte) v1;
+        state2 <<= len2;
+        bitPos2 += len2;
+        block[dst2 + n] = (byte) v2;
+        state3 <<= len3;
+        bitPos3 += len3;
+        block[dst3 + n] = (byte) v3;
+        n++;
+      }
     }
 
     // Process any remaining bytes at the end of the whole chunk
@@ -608,10 +566,14 @@ public class HuffmanDecoder implements EntropyDecoder {
     for (int i = count4; i < count; i++)
       block[blkptr + i] = (byte) this.bitstream.readBits(8);
 
-    return (((idx0 - base0) << 3) - (bs0 + HuffmanCommon.MAX_SYMBOL_SIZE_V4) == szBits0)
-        && (((idx1 - base1) << 3) - (bs1 + HuffmanCommon.MAX_SYMBOL_SIZE_V4) == szBits1)
-        && (((idx2 - base2) << 3) - (bs2 + HuffmanCommon.MAX_SYMBOL_SIZE_V4) == szBits2)
-        && (((idx3 - base3) << 3) - (bs3 + HuffmanCommon.MAX_SYMBOL_SIZE_V4) == szBits3);
+    return (bitPos0 == szBits0) && (bitPos1 == szBits1)
+        && (bitPos2 == szBits2) && (bitPos3 == szBits3);
+  }
+
+  private void readFragment(int base, int bits) {
+    this.bitstream.readBits(this.buffer, base, bits);
+    final int end = base + ((bits + 7) >>> 3);
+    Arrays.fill(this.buffer, end, end + FRAGMENT_GUARD_BYTES, (byte) 0);
   }
 
   // Decode four independent fragments, each with a previous-byte Huffman model.
@@ -619,6 +581,7 @@ public class HuffmanDecoder implements EntropyDecoder {
     if (this.tablesOrder1 == null)
       this.tablesOrder1 = new short[256 * (1 << 12)];
 
+    final short[] tables = this.tablesOrder1;
     int startChunk = blkptr;
     final int end = blkptr + count;
 
@@ -677,63 +640,181 @@ public class HuffmanDecoder implements EntropyDecoder {
         nbBits[j] = bits;
       }
 
-      final int stride = ((fragSize * 12 + 7) >>> 3) + 8;
-      final int minBufSize = 4 * stride;
+      final int stride = ((fragSize * 12 + 7) >>> 3) + FRAGMENT_GUARD_BYTES;
 
-      if (this.buffer.length < minBufSize)
-        this.buffer = new byte[minBufSize];
+      if (this.buffer.length < 4 * stride)
+        this.buffer = new byte[4 * stride];
 
-      final long[] states = new long[4];
-      final int[] bits = new int[4];
-      final int[] prevs = new int[4];
-      final int[] positions = {0, stride, 2 * stride, 3 * stride};
+      final int base0 = 0;
+      final int base1 = stride;
+      final int base2 = 2 * stride;
+      final int base3 = 3 * stride;
+      this.readFragment(base0, nbBits[0]);
+      this.readFragment(base1, nbBits[1]);
+      this.readFragment(base2, nbBits[2]);
+      this.readFragment(base3, nbBits[3]);
 
-      for (int j = 0; j < 4; j++) {
-        final int pos = positions[j];
-        final int payloadBytes = (nbBits[j] + 7) >>> 3;
-        this.bitstream.readBits(this.buffer, pos, nbBits[j]);
-        Arrays.fill(this.buffer, pos + payloadBytes, pos + payloadBytes + 8, (byte) 0);
+      final byte[] buffer = this.buffer;
+      final int dst0 = startChunk;
+      final int dst1 = startChunk + fragSize;
+      final int dst2 = startChunk + 2 * fragSize;
+      final int dst3 = startChunk + 3 * fragSize;
+      int bitPos0 = 0, bitPos1 = 0, bitPos2 = 0, bitPos3 = 0;
+      int prev0 = 0, prev1 = 0, prev2 = 0, prev3 = 0;
+      int invalid = 0;
+      int n = 0;
+
+      // Load an MSB-aligned window per fragment. At least 57 bits fit in each window.
+      while (n <= fragSize - 4) {
+        long state0 = Memory.BigEndian.readLong64(buffer, base0 + (bitPos0 >>> 3))
+            << (bitPos0 & 7);
+        long state1 = Memory.BigEndian.readLong64(buffer, base1 + (bitPos1 >>> 3))
+            << (bitPos1 & 7);
+        long state2 = Memory.BigEndian.readLong64(buffer, base2 + (bitPos2 >>> 3))
+            << (bitPos2 & 7);
+        long state3 = Memory.BigEndian.readLong64(buffer, base3 + (bitPos3 >>> 3))
+            << (bitPos3 & 7);
+
+        final int v00 = tables[(prev0 << 12) | (int) (state0 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v10 = tables[(prev1 << 12) | (int) (state1 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v20 = tables[(prev2 << 12) | (int) (state2 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v30 = tables[(prev3 << 12) | (int) (state3 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int len00 = v00 & 0xFF;
+        final int len10 = v10 & 0xFF;
+        final int len20 = v20 & 0xFF;
+        final int len30 = v30 & 0xFF;
+        invalid |= (len00 - 1) | (len10 - 1) | (len20 - 1) | (len30 - 1);
+        state0 <<= len00;
+        state1 <<= len10;
+        state2 <<= len20;
+        state3 <<= len30;
+        prev0 = v00 >>> 8;
+        block[dst0 + n + 0] = (byte) prev0;
+        prev1 = v10 >>> 8;
+        block[dst1 + n + 0] = (byte) prev1;
+        prev2 = v20 >>> 8;
+        block[dst2 + n + 0] = (byte) prev2;
+        prev3 = v30 >>> 8;
+        block[dst3 + n + 0] = (byte) prev3;
+
+        final int v01 = tables[(prev0 << 12) | (int) (state0 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v11 = tables[(prev1 << 12) | (int) (state1 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v21 = tables[(prev2 << 12) | (int) (state2 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v31 = tables[(prev3 << 12) | (int) (state3 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int len01 = v01 & 0xFF;
+        final int len11 = v11 & 0xFF;
+        final int len21 = v21 & 0xFF;
+        final int len31 = v31 & 0xFF;
+        invalid |= (len01 - 1) | (len11 - 1) | (len21 - 1) | (len31 - 1);
+        state0 <<= len01;
+        state1 <<= len11;
+        state2 <<= len21;
+        state3 <<= len31;
+        prev0 = v01 >>> 8;
+        block[dst0 + n + 1] = (byte) prev0;
+        prev1 = v11 >>> 8;
+        block[dst1 + n + 1] = (byte) prev1;
+        prev2 = v21 >>> 8;
+        block[dst2 + n + 1] = (byte) prev2;
+        prev3 = v31 >>> 8;
+        block[dst3 + n + 1] = (byte) prev3;
+
+        final int v02 = tables[(prev0 << 12) | (int) (state0 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v12 = tables[(prev1 << 12) | (int) (state1 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v22 = tables[(prev2 << 12) | (int) (state2 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v32 = tables[(prev3 << 12) | (int) (state3 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int len02 = v02 & 0xFF;
+        final int len12 = v12 & 0xFF;
+        final int len22 = v22 & 0xFF;
+        final int len32 = v32 & 0xFF;
+        invalid |= (len02 - 1) | (len12 - 1) | (len22 - 1) | (len32 - 1);
+        state0 <<= len02;
+        state1 <<= len12;
+        state2 <<= len22;
+        state3 <<= len32;
+        prev0 = v02 >>> 8;
+        block[dst0 + n + 2] = (byte) prev0;
+        prev1 = v12 >>> 8;
+        block[dst1 + n + 2] = (byte) prev1;
+        prev2 = v22 >>> 8;
+        block[dst2 + n + 2] = (byte) prev2;
+        prev3 = v32 >>> 8;
+        block[dst3 + n + 2] = (byte) prev3;
+
+        final int v03 = tables[(prev0 << 12) | (int) (state0 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v13 = tables[(prev1 << 12) | (int) (state1 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v23 = tables[(prev2 << 12) | (int) (state2 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int v33 = tables[(prev3 << 12) | (int) (state3 >>> LOOKUP_SHIFT)] & 0xFFFF;
+        final int len03 = v03 & 0xFF;
+        final int len13 = v13 & 0xFF;
+        final int len23 = v23 & 0xFF;
+        final int len33 = v33 & 0xFF;
+        invalid |= (len03 - 1) | (len13 - 1) | (len23 - 1) | (len33 - 1);
+        prev0 = v03 >>> 8;
+        block[dst0 + n + 3] = (byte) prev0;
+        prev1 = v13 >>> 8;
+        block[dst1 + n + 3] = (byte) prev1;
+        prev2 = v23 >>> 8;
+        block[dst2 + n + 3] = (byte) prev2;
+        prev3 = v33 >>> 8;
+        block[dst3 + n + 3] = (byte) prev3;
+
+        bitPos0 += len00 + len01 + len02 + len03;
+        bitPos1 += len10 + len11 + len12 + len13;
+        bitPos2 += len20 + len21 + len22 + len23;
+        bitPos3 += len30 + len31 + len32 + len33;
+        n += 4;
       }
 
-      boolean invalid = false;
-
-      // Refill each fragment once per group of up to four symbols.
-      for (int i = 0; i < fragSize; i += 4) {
-        for (int j = 0; j < 4; j++) {
-          final int shift = (56 - bits[j]) & -8;
-          states[j] = (states[j] << shift)
-              | (Memory.BigEndian.readLong64(this.buffer, positions[j]) >>> (63 - shift) >>> 1);
-          positions[j] += shift >>> 3;
-          bits[j] += shift - 12;
-        }
-
-        final int limit = Math.min(i + 4, fragSize);
-
-        for (int k = i; k < limit; k++) {
-          for (int j = 0; j < 4; j++) {
-            final int prefix = (int) (states[j] >>> bits[j]) & TABLE_MASK_V4;
-            final int val = this.tablesOrder1[(prevs[j] << 12) | prefix] & 0xFFFF;
-            final int len = val & 0xFF;
-            invalid |= len == 0;
-            bits[j] -= len;
-            prevs[j] = val >>> 8;
-            block[startChunk + j * fragSize + k] = (byte) prevs[j];
-          }
-        }
-
-        for (int j = 0; j < 4; j++)
-          bits[j] += 12;
-      }
-
-      if (invalid)
+      if (invalid < 0)
         return -1;
 
-      for (int j = 0; j < 4; j++) {
-        final int used = ((positions[j] - j * stride) << 3) - bits[j];
+      if (n < fragSize) {
+        long state0 = Memory.BigEndian.readLong64(buffer, base0 + (bitPos0 >>> 3))
+            << (bitPos0 & 7);
+        long state1 = Memory.BigEndian.readLong64(buffer, base1 + (bitPos1 >>> 3))
+            << (bitPos1 & 7);
+        long state2 = Memory.BigEndian.readLong64(buffer, base2 + (bitPos2 >>> 3))
+            << (bitPos2 & 7);
+        long state3 = Memory.BigEndian.readLong64(buffer, base3 + (bitPos3 >>> 3))
+            << (bitPos3 & 7);
 
-        if (used != nbBits[j])
-          return -1;
+        while (n < fragSize) {
+          final int v0 = tables[(prev0 << 12) | (int) (state0 >>> LOOKUP_SHIFT)] & 0xFFFF;
+          final int len0 = v0 & 0xFF;
+          final int v1 = tables[(prev1 << 12) | (int) (state1 >>> LOOKUP_SHIFT)] & 0xFFFF;
+          final int len1 = v1 & 0xFF;
+          final int v2 = tables[(prev2 << 12) | (int) (state2 >>> LOOKUP_SHIFT)] & 0xFFFF;
+          final int len2 = v2 & 0xFF;
+          final int v3 = tables[(prev3 << 12) | (int) (state3 >>> LOOKUP_SHIFT)] & 0xFFFF;
+          final int len3 = v3 & 0xFF;
+
+          if ((len0 == 0) || (len1 == 0) || (len2 == 0) || (len3 == 0))
+            return -1;
+
+          state0 <<= len0;
+          bitPos0 += len0;
+          prev0 = v0 >>> 8;
+          block[dst0 + n] = (byte) prev0;
+          state1 <<= len1;
+          bitPos1 += len1;
+          prev1 = v1 >>> 8;
+          block[dst1 + n] = (byte) prev1;
+          state2 <<= len2;
+          bitPos2 += len2;
+          prev2 = v2 >>> 8;
+          block[dst2 + n] = (byte) prev2;
+          state3 <<= len3;
+          bitPos3 += len3;
+          prev3 = v3 >>> 8;
+          block[dst3 + n] = (byte) prev3;
+          n++;
+        }
       }
+
+      if ((bitPos0 != nbBits[0]) || (bitPos1 != nbBits[1])
+          || (bitPos2 != nbBits[2]) || (bitPos3 != nbBits[3]))
+        return -1;
 
       this.bitstream.readBits(block, startChunk + 4 * fragSize,
           8 * (sizeChunk - (4 * fragSize)));
