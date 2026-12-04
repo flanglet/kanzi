@@ -90,7 +90,7 @@ public class RLT implements ByteTransform {
     final byte[] src = input.array;
     final byte[] dst = output.array;
     Global.DataType dt = Global.DataType.UNDEFINED;
-    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQ/TPAQX
+    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQX
 
     if (this.ctx != null) {
       dt = (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
@@ -99,10 +99,9 @@ public class RLT implements ByteTransform {
           || (dt == Global.DataType.UTF8))
         return false;
 
-      final String entropyType = ((String) this.ctx.getOrDefault("entropy", ""))
-          .toUpperCase(Locale.ROOT);
+      final String entropyType = ((String) this.ctx.getOrDefault("entropy", ""));
 
-      if (entropyType.equals("TPAQ") || entropyType.equals("TPAQX"))
+      if (entropyType.equalsIgnoreCase("TPAQX"))
         minRun = RUN_THRESHOLD + 1;
     }
 
