@@ -227,6 +227,7 @@ public class SRT implements ByteTransform {
     final int[] _buckets = this.buckets;
     final int[] _bucketEnds = this.bucketEnds;
     final int[] _r2s = this.r2s;
+    final boolean[] seen = new boolean[nbSymbols];
 
     for (int i = 0, bucketPos = 0; i < nbSymbols; i++) {
       final int c = _symbols[i] & 0xFF;
@@ -234,7 +235,13 @@ public class SRT implements ByteTransform {
       if (bucketPos >= count)
         return false;
 
-      _r2s[src[srcIdx + bucketPos] & 0xFF] = c;
+      final int rank = src[srcIdx + bucketPos] & 0xFF;
+
+      if ((rank >= nbSymbols) || (seen[rank] == true))
+        return false;
+
+      seen[rank] = true;
+      _r2s[rank] = c;
       _buckets[c] = bucketPos + 1;
       bucketPos += _freqs[c];
       _bucketEnds[c] = bucketPos;
@@ -264,6 +271,10 @@ public class SRT implements ByteTransform {
       dst[dstIdx + i++] = (byte) c;
       if (pos < end) {
         final int r = src[srcIdx + pos] & 0xFF;
+
+        if (r >= nbSymbols)
+          return false;
+
         _buckets[c]++;
         System.arraycopy(_r2s, 1, _r2s, 0, r);
         _r2s[r] = c;
