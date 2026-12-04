@@ -187,8 +187,8 @@ public class CompressedOutputStream extends OutputStream {
 
     // If input size has been provided, calculate the number of blocks
     this.inputSize = (Long) ctx.getOrDefault("fileSize", 0L);
-    final int nbBlocks = (this.inputSize == 0) ? 0 : (int) ((this.inputSize + (bSize - 1)) / bSize);
-    this.nbInputBlocks = Math.min(nbBlocks, MAX_CONCURRENCY - 1);
+    final long nbBlocks = (this.inputSize == 0) ? 0 : (this.inputSize + (bSize - 1)) / bSize;
+    this.nbInputBlocks = (int) Math.min(nbBlocks, MAX_CONCURRENCY - 1);
 
     int checksum = (Integer) ctx.getOrDefault("checksum", 0);
 
@@ -736,7 +736,7 @@ public class CompressedOutputStream extends OutputStream {
 
       try {
         if (blockLength == 0) {
-          this.processedBlockId.incrementAndGet();
+          this.processedBlockId.compareAndSet(currentBlockId - 1, currentBlockId);
           return new Status(currentBlockId, 0, "Success");
         }
 
@@ -1073,9 +1073,9 @@ public class CompressedOutputStream extends OutputStream {
           chkSize = (int) Math.min(written, 1 << 30);
         }
 
-        // After completion of the entropy coding, increment the block id.
-        // It unblocks the task processing the next block (if any).
-        this.processedBlockId.incrementAndGet();
+        // After completion of the entropy coding, advance the block id
+        // without overwriting CANCEL_TASKS_ID.
+        this.processedBlockId.compareAndSet(currentBlockId - 1, currentBlockId);
 
         return new Status(currentBlockId, 0, "Success");
       } catch (Exception e) {
@@ -1083,9 +1083,8 @@ public class CompressedOutputStream extends OutputStream {
         return new Status(currentBlockId, Error.ERR_PROCESS_BLOCK,
             "Error in block " + currentBlockId + ": " + e.getMessage());
       } finally {
-        // Make sure to unfreeze next block
-        if (this.processedBlockId.get() == this.blockId - 1)
-          this.processedBlockId.incrementAndGet();
+        // Make sure to unfreeze next block without overwriting CANCEL_TASKS_ID
+        this.processedBlockId.compareAndSet(this.blockId - 1, this.blockId);
 
         if (ee != null)
           ee.dispose();

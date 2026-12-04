@@ -344,8 +344,8 @@ public class CompressedInputStream extends InputStream {
 
       if (oSize != 0) {
         this.outputSize = ((oSize < 0) || (oSize >= (1L << 48))) ? 0 : oSize;
-        int nbBlocks = (int) ((this.outputSize + this.blockSize - 1) / this.blockSize);
-        this.nbInputBlocks = Math.min(nbBlocks, MAX_CONCURRENCY - 1);
+        long nbBlocks = (this.outputSize + this.blockSize - 1) / this.blockSize;
+        this.nbInputBlocks = (int) Math.min(nbBlocks, MAX_CONCURRENCY - 1);
       }
     }
   }
@@ -433,8 +433,8 @@ public class CompressedInputStream extends InputStream {
       if (szMask != 0) {
         this.outputSize = this.ibs.readBits(16 * szMask);
         this.ctx.put("outputSize", this.outputSize);
-        final int nbBlocks = (int) ((this.outputSize + this.blockSize - 1) / this.blockSize);
-        this.nbInputBlocks = Math.min(nbBlocks, MAX_CONCURRENCY - 1);
+        final long nbBlocks = (this.outputSize + this.blockSize - 1) / this.blockSize;
+        this.nbInputBlocks = (int) Math.min(nbBlocks, MAX_CONCURRENCY - 1);
       }
 
       // Read and verify checksum
@@ -681,7 +681,7 @@ public class CompressedInputStream extends InputStream {
   }
 
   private boolean isFullBlockExpected(Status status) {
-    if (this.outputSize <= 0 || status.skipped)
+    if ((this.outputSize <= 0) || (status.skipped) || (status.blockId <= 0))
       return false;
 
     final int to = (int) this.ctx.getOrDefault("to", MAX_BLOCK_ID);
@@ -699,6 +699,9 @@ public class CompressedInputStream extends InputStream {
    * @throws IOException If an I/O error occurs during block processing.
    */
   private long processBlock() throws IOException {
+    if (this.blockId.get() == CANCEL_TASKS_ID)
+      return 0;
+
     this.readHeader();
 
     try {
@@ -711,8 +714,12 @@ public class CompressedInputStream extends InputStream {
       long decoded = 0;
 
       while (true) {
-        List<Callable<Status>> tasks = new ArrayList<>(this.jobs);
         final int firstBlockId = this.blockId.get();
+
+        if (firstBlockId == CANCEL_TASKS_ID)
+          break;
+
+        List<Callable<Status>> tasks = new ArrayList<>(this.jobs);
         int nbTasks = this.jobs;
         int[] jobsPerTask;
 
@@ -1185,9 +1192,15 @@ public class CompressedInputStream extends InputStream {
         }
 
         read -= blockHeader.bytes.length << 3;
-      } else if (encodedBlockBytes > Integer.MAX_VALUE) {
-        this.processedBlockId.set(CANCEL_TASKS_ID);
-        return new Status(data, currentBlockId, 0, 0, Error.ERR_BLOCK_SIZE, "Invalid block size");
+      } else {
+        final long maxLegacyBlockBytes =
+            Math.min(Math.max((long) maxTransformedCopyLength + 64, DEFAULT_BUFFER_SIZE),
+                Integer.MAX_VALUE);
+
+        if (encodedBlockBytes > maxLegacyBlockBytes) {
+          this.processedBlockId.set(CANCEL_TASKS_ID);
+          return new Status(data, currentBlockId, 0, 0, Error.ERR_BLOCK_SIZE, "Invalid block size");
+        }
       }
 
       final int r = (int) encodedBlockBytes;
@@ -1206,9 +1219,9 @@ public class CompressedInputStream extends InputStream {
         read -= chkSize;
       }
 
-      // After completion of the bitstream reading, increment the block id.
-      // It unblocks the task processing the next block (if any)
-      this.processedBlockId.incrementAndGet();
+      // After completion of the bitstream reading, advance the block id
+      // without overwriting CANCEL_TASKS_ID.
+      this.processedBlockId.compareAndSet(currentBlockId - 1, currentBlockId);
 
       // Check if the block must be skipped
       final int from = (int) this.ctx.getOrDefault("from", 0);
@@ -1263,6 +1276,16 @@ public class CompressedInputStream extends InputStream {
           this.processedBlockId.set(CANCEL_TASKS_ID);
           return new Status(data, currentBlockId, 0, checksum1, Error.ERR_READ_FILE,
               "Invalid compressed block length: " + preTransformLength);
+        }
+
+        final int checksumSize = (this.hasher64 != null) ? 8 : ((this.hasher32 != null) ? 4 : 0);
+        final long minEncodedBlockBits = ((long) blockHeader.bytes.length + checksumSize
+            + (transformedCopy ? preTransformLength : 0)) << 3;
+
+        if (encodedBlockLength < minEncodedBlockBits) {
+          this.processedBlockId.set(CANCEL_TASKS_ID);
+          return new Status(data, currentBlockId, 0, checksum1, Error.ERR_BLOCK_SIZE,
+              "Invalid block size");
         }
 
         Event.HashType hashType = Event.HashType.NO_HASH;
@@ -1401,9 +1424,8 @@ public class CompressedInputStream extends InputStream {
         return new Status(data, currentBlockId, 0, checksum1, Error.ERR_PROCESS_BLOCK,
             "Error in block " + currentBlockId + ": " + e.getMessage());
       } finally {
-        // Make sure to unfreeze next block
-        if (this.processedBlockId.get() == this.blockId - 1)
-          this.processedBlockId.incrementAndGet();
+        // Make sure to unfreeze next block without overwriting CANCEL_TASKS_ID
+        this.processedBlockId.compareAndSet(this.blockId - 1, this.blockId);
 
         if (ed != null)
           ed.dispose();
