@@ -136,45 +136,113 @@ public final class DefaultInputBitStream implements InputBitStream {
 
     // Byte aligned cursor ?
     if ((this.availBits & 7) == 0) {
-      if (this.availBits == 0)
-        this.pullCurrent();
-
-      // Empty this.current
+      // Drain any whole bytes already cached in this.current
       while ((this.availBits > 0) && (remaining >= 8)) {
-        bits[start] = (byte) this.readBits(8);
-        start++;
+        this.availBits -= 8;
+        bits[start++] = (byte) (this.current >>> this.availBits);
         remaining -= 8;
       }
 
-      // Copy internal buffer to bits array
-      while ((remaining >> 3) > this.maxPosition + 1 - this.position) {
-        final int sz = this.maxPosition + 1 - this.position;
-        System.arraycopy(this.buffer, this.position, bits, start, sz);
-        start += sz;
-        remaining -= (sz << 3);
-        this.position = this.maxPosition + 1;
-        this.readFromInputStream(this.buffer.length);
+      if (remaining >= 8) {
+        int availBytes = this.maxPosition + 1 - this.position;
+        int remBytes = remaining >> 3;
+
+        // First drain any bytes still sitting in the internal buffer
+        if (availBytes > 0) {
+          final int copyBytes = Math.min(remBytes, availBytes);
+          System.arraycopy(this.buffer, this.position, bits, start, copyBytes);
+          this.position += copyBytes;
+          start += copyBytes;
+          remBytes -= copyBytes;
+          remaining -= (copyBytes << 3);
+        }
+
+        // For large aligned reads, bypass the internal buffer and read directly
+        // into the destination array to avoid an extra copy.
+        if (remBytes >= this.buffer.length) {
+          this.read += (((long) this.maxPosition + 1) << 3);
+          this.position = 0;
+          this.maxPosition = -1;
+
+          while (remBytes >= this.buffer.length) {
+            int size;
+
+            try {
+              size = this.is.read(bits, start, remBytes);
+            } catch (IOException e) {
+              throw new BitStreamException(e.getMessage(), BitStreamException.END_OF_STREAM);
+            }
+
+            if (size <= 0) {
+              throw new BitStreamException("No more data to read in the bitstream",
+                  BitStreamException.END_OF_STREAM);
+            }
+
+            this.read += (((long) size) << 3);
+            start += size;
+            remBytes -= size;
+            remaining -= (size << 3);
+          }
+        }
+
+        // Refill the internal buffer for any remaining whole bytes
+        while (remBytes > 0) {
+          final int got = this.readFromInputStream(this.buffer.length);
+          final int copyBytes = Math.min(remBytes, got);
+          System.arraycopy(this.buffer, this.position, bits, start, copyBytes);
+          this.position += copyBytes;
+          start += copyBytes;
+          remBytes -= copyBytes;
+          remaining -= (copyBytes << 3);
+        }
+      }
+    } else if (remaining >= 64) {
+      // Not byte aligned: drain whole bytes from this.current so availBits is in [1..7].
+      // Each output byte then combines the low 'shr' bits of the previous input byte
+      // with the high 'shl = 8 - shr' bits of the next input byte.
+      while (this.availBits >= 8) {
+        this.availBits -= 8;
+        bits[start++] = (byte) (this.current >>> this.availBits);
+        remaining -= 8;
       }
 
-      final int r = (remaining >> 6) << 3;
+      final int shr = this.availBits;
+      final int shl = 8 - shr;
+      int remBytes = remaining >> 3;
 
-      if (r > 0) {
-        System.arraycopy(this.buffer, this.position, bits, start, r);
-        this.position += r;
-        start += r;
-        remaining -= (r << 3);
-      }
-    } else {
-      // Not byte aligned
-      final int r = 64 - this.availBits;
+      while (remBytes > 0) {
+        if (this.position > this.maxPosition)
+          this.readFromInputStream(this.buffer.length);
 
-      while (remaining >= 64) {
-        final long v = this.current & ((1L << this.availBits) - 1);
-        this.pullCurrent();
-        this.availBits -= r;
-        Memory.BigEndian.writeLong64(bits, start, (v << r) | (this.current >>> this.availBits));
-        start += 8;
-        remaining -= 64;
+        final int availBytes = this.maxPosition + 1 - this.position;
+        final int n = Math.min(remBytes, availBytes);
+        final byte[] src = this.buffer;
+        int srcPos = this.position;
+
+        // First byte stitches the leftover bits in this.current with src[srcPos]
+        bits[start] = (byte) (((this.current & 0xFFL) << shl) | ((src[srcPos] & 0xFF) >>> shr));
+
+        int k = 1;
+
+        // Process 8 bytes at a time: shifting a big-endian 64-bit word left by 'shl'
+        // aligns bytes 0..6 directly, leaving only the low 'shl' bits of byte 7 to OR in.
+        for (; k + 8 <= n; k += 8) {
+          final long prev = Memory.BigEndian.readLong64(src, srcPos + k - 1);
+          final long out = (prev << shl) | ((src[srcPos + k + 7] & 0xFFL) >>> shr);
+          Memory.BigEndian.writeLong64(bits, start + k, out);
+        }
+
+        // Scalar tail for the remaining < 8 bytes in this buffer chunk
+        for (; k < n; k++)
+          bits[start + k] =
+              (byte) (((src[srcPos + k - 1] & 0xFF) << shl) | ((src[srcPos + k] & 0xFF) >>> shr));
+
+        // Carry the unconsumed low 'shr' bits of the last read byte in this.current
+        this.current = src[srcPos + n - 1] & 0xFFL;
+        this.position += n;
+        start += n;
+        remBytes -= n;
+        remaining -= (n << 3);
       }
     }
 
