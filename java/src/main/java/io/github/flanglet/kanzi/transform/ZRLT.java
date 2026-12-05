@@ -164,6 +164,7 @@ public final class ZRLT implements ByteTransform {
     final int srcEnd = srcIdx + count;
     final int dstEnd = output.length;
     int runLength = 0;
+    int runStart = 0;
 
     mainLoop: while (true) {
       int val = src[srcIdx] & 0xFF;
@@ -171,16 +172,24 @@ public final class ZRLT implements ByteTransform {
       if (val <= 1) {
         // Generate the run length bit by bit (but force MSB)
         runLength = 1;
+        runStart = srcIdx;
 
         do {
           runLength += (runLength + val);
           srcIdx++;
 
-          if (srcIdx >= srcEnd)
+          if (srcIdx >= srcEnd) {
+            if (srcIdx - runStart >= 31)
+              return false;
+
             break mainLoop;
+          }
 
           val = src[srcIdx] & 0xFF;
         } while (val <= 1);
+
+        if (srcIdx - runStart >= 31)
+          return false;
 
         runLength--;
 
