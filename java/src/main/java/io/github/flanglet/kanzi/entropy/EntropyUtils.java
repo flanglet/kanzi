@@ -36,11 +36,11 @@ public class EntropyUtils {
   // alphabet must be sorted in increasing order
   // alphabet length must be a power of 2 up to 256
   public static int encodeAlphabet(OutputBitStream obs, int[] alphabet, int count) {
-    // Alphabet length must be a power of 2
-    if ((alphabet.length & (alphabet.length - 1)) != 0)
+    // Alphabet length must be 0 or a power of 2 up to 256
+    if ((alphabet.length > 256) || ((alphabet.length & (alphabet.length - 1)) != 0))
       return -1;
 
-    if ((alphabet.length > 256) || (count > alphabet.length))
+    if ((count < 0) || (count > alphabet.length))
       return -1;
 
     switch (count) {
@@ -110,11 +110,12 @@ public class EntropyUtils {
 
     // Decode presence flags
     for (int i = 0; i <= lastMask; i++) {
-      final int mask = (int) ibs.readBits(8);
+      int m = (int) ibs.readBits(8);
+      final int n = i << 3;
 
-      for (int j = 0; j < 8; j++) {
-        if ((mask & (1 << j)) != 0)
-          alphabet[count++] = (i << 3) + j;
+      while (m != 0) {
+        alphabet[count++] = n + Integer.numberOfTrailingZeros(m);
+        m &= (m - 1);
       }
     }
 
@@ -165,18 +166,20 @@ public class EntropyUtils {
     int sumScaledFreq = 0;
     int sumFreq = 0;
     int idxMax = 0;
+    final long inv = (((long) scale << 32) + (totalFreq >>> 1)) / totalFreq;
 
-    // Scale frequencies by suqeezing/stretching distribution over complete range
+    // Scale frequencies by squeezing/stretching distribution over complete range
     for (int i = 0; i < alphabet.length; i++) {
-      alphabet[i] = 0;
       final int f = freqs[i];
 
       if (f == 0)
         continue;
 
-      long sf = (long) freqs[i] * scale;
-      final int scaledFreq =
-          sf <= totalFreq ? 1 : (int) ((sf + ((long) (totalFreq) >> 1)) / (long) (totalFreq));
+      int scaledFreq = (int) (((f * inv) + (1L << 31)) >>> 32);
+
+      if (scaledFreq == 0)
+        scaledFreq = 1;
+
       alphabet[alphabetSize++] = i;
       sumScaledFreq += scaledFreq;
       freqs[i] = scaledFreq;
@@ -252,22 +255,19 @@ public class EntropyUtils {
    * @return The number of bytes written to the bitstream.
    */
   public static int writeVarInt(OutputBitStream bs, int value) {
-    int res = 0;
+    long v = value & 0xFFFFFFFFL;
+    long packed = 0;
+    int bytes = 1;
 
-    if ((value >= 128) || (value < 0)) {
-      bs.writeBits(0x80 | (value & 0x7F), 8);
-      value >>>= 7;
-      res++;
-
-      while (value >= 128) {
-        bs.writeBits(0x80 | (value & 0x7F), 8);
-        value >>>= 7;
-        res++;
-      }
+    while (v >= 128) {
+      packed = (packed << 8) | (0x80L | (v & 0x7FL));
+      v >>>= 7;
+      bytes++;
     }
 
-    bs.writeBits(value, 8);
-    return res;
+    packed = (packed << 8) | v;
+    bs.writeBits(packed, bytes << 3);
+    return bytes;
   }
 
   /**
