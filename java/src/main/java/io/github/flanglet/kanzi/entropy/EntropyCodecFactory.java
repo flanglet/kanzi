@@ -280,6 +280,7 @@ public class EntropyCodecFactory {
       case "HUFFMAN1":
         return HUFFMAN1_TYPE;
 
+      case "ANS":
       case "ANS0":
         return ANS0_TYPE;
 

@@ -134,6 +134,19 @@ public final class FRZRLT implements ByteTransform {
     return success && srcIdx == srcEnd;
   }
 
+  private static final long[] KEEP_MASK = new long[] {
+      0xFFFFFFFFFFFFFFFFL, 0xFFFFFFFFFFFF0000L,
+      0xFFFFFFFFFF000000L, 0xFFFFFFFF00000000L,
+      0xFFFFFF00000000FFL, 0xFFFF0000000000FFL,
+      0xFF000000000000FFL, 0x00000000000000FFL
+  };
+  private static final long[] SHIFT_MASK = new long[] {
+      0x0000000000000000L, 0x000000000000FF00L,
+      0x0000000000FFFF00L, 0x00000000FFFFFF00L,
+      0x000000FFFFFF0000L, 0x0000FFFFFFFF0000L,
+      0x00FFFFFFFFFF0000L, 0xFFFFFFFFFFFF0000L
+  };
+
   @Override
   public boolean inverse(SliceByteArray input, SliceByteArray output) {
     if (input != null && input.length == 0)
@@ -146,12 +159,13 @@ public final class FRZRLT implements ByteTransform {
     final int dstEnd = output.length;
     int srcIdx = input.index;
     int dstIdx = output.index;
-    final int[] r2s = new int[256];
-    for (int i = 0; i < 256; i++) r2s[i] = i;
+    final byte[] r2s = new byte[256];
+    for (int i = 0; i < 256; i++) r2s[i] = (byte) i;
+    long r07 = 0x0706050403020100L;
     while (srcIdx < srcEnd) {
       int val = src[srcIdx] & 255;
       if (val <= 1) {
-        final byte c0 = (byte) r2s[0];
+        final byte c0 = (byte) r07;
         if (srcIdx + 1 < srcEnd && (src[srcIdx + 1] & 255) > 1) {
           final int runLength = 1 + val;
           if (runLength > dstEnd - dstIdx)
@@ -173,7 +187,14 @@ public final class FRZRLT implements ByteTransform {
             val = src[srcIdx] & 255;
           } while (val <= 1);
           final int runLength = (int) (run - 1);
-          Arrays.fill(dst, dstIdx, dstIdx + runLength, c0);
+          if (runLength <= 16 && dstIdx + 16 <= dstEnd) {
+            final long c8 = (c0 & 0xFFL) * 0x0101010101010101L;
+            Memory.LittleEndian.writeLong64(dst, dstIdx, c8);
+            if (runLength > 8)
+              Memory.LittleEndian.writeLong64(dst, dstIdx + 8, c8);
+          } else {
+            Arrays.fill(dst, dstIdx, dstIdx + runLength, c0);
+          }
           dstIdx += runLength;
           if (srcIdx == srcEnd)
             break;
@@ -191,15 +212,24 @@ public final class FRZRLT implements ByteTransform {
         rank = val - 1;
         srcIdx++;
       }
-      final int c = r2s[rank];
-      dst[dstIdx++] = (byte) c;
-      final int pos = rank >>> 2;
-      if (rank - pos <= 8) {
-        for (int k = rank; k > pos; k--) r2s[k] = r2s[k - 1];
+      if (rank < 8) {
+        final long c = (r07 >>> (rank << 3)) & 0xFFL;
+        dst[dstIdx++] = (byte) c;
+        r07 = (r07 & KEEP_MASK[rank]) | ((r07 << 8) & SHIFT_MASK[rank]) | (c << ((rank & 4) << 1));
       } else {
-        System.arraycopy(r2s, pos, r2s, pos + 1, rank - pos);
+        final byte c = r2s[rank];
+        dst[dstIdx++] = c;
+        final int pos = rank >>> 2;
+        if (pos < 8) {
+          Memory.LittleEndian.writeLong64(r2s, 0, r07);
+          System.arraycopy(r2s, pos, r2s, pos + 1, rank - pos);
+          r2s[pos] = c;
+          r07 = Memory.LittleEndian.readLong64(r2s, 0);
+        } else {
+          System.arraycopy(r2s, pos, r2s, pos + 1, rank - pos);
+          r2s[pos] = c;
+        }
       }
-      r2s[pos] = c;
     }
     input.index = srcIdx;
     output.index = dstIdx;

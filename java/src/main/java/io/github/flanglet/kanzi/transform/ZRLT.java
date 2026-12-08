@@ -18,6 +18,7 @@
 
 package io.github.flanglet.kanzi.transform;
 
+import java.util.Arrays;
 import java.util.Map;
 import io.github.flanglet.kanzi.ByteTransform;
 import io.github.flanglet.kanzi.Global;
@@ -82,10 +83,35 @@ public final class ZRLT implements ByteTransform {
         if (src[srcIdx] == 0) {
           int runLength = 1;
 
-          while ((srcIdx + runLength < srcEnd) && (src[srcIdx + runLength] == src[srcIdx]))
-            runLength++;
+          if ((srcIdx + 1 < srcEnd) && (src[srcIdx + 1] == 0)) {
+            runLength = 2;
+
+            while (srcIdx + runLength + 8 <= srcEnd) {
+              final long w = LittleEndian.readLong64(src, srcIdx + runLength);
+
+              if (w != 0) {
+                runLength += Long.numberOfTrailingZeros(w) >>> 3;
+                break;
+              }
+
+              runLength += 8;
+            }
+
+            while ((srcIdx + runLength < srcEnd) && (src[srcIdx + runLength] == 0))
+              runLength++;
+          }
 
           srcIdx += runLength;
+
+          if (runLength <= 2) {
+            if (dstIdx >= dstEnd) {
+              res = false;
+              break;
+            }
+
+            dst[dstIdx++] = (byte) (runLength - 1);
+            continue;
+          }
 
           // Encode length
           runLength++;
@@ -170,6 +196,22 @@ public final class ZRLT implements ByteTransform {
       int val = src[srcIdx] & 0xFF;
 
       if (val <= 1) {
+        if ((srcIdx + 1 < srcEnd) && ((src[srcIdx + 1] & 0xFF) > 1)) {
+          final int rl = 1 + val;
+
+          if (rl > dstEnd - dstIdx)
+            return false;
+
+          dst[dstIdx] = 0;
+
+          if (val != 0)
+            dst[dstIdx + 1] = 0;
+
+          dstIdx += rl;
+          srcIdx++;
+          continue;
+        }
+
         // Generate the run length bit by bit (but force MSB)
         runLength = 1;
         runStart = srcIdx;
@@ -197,29 +239,32 @@ public final class ZRLT implements ByteTransform {
           if (dstIdx + runLength >= dstEnd)
             break;
 
-          while (runLength > 0) {
-            runLength--;
-            dst[dstIdx++] = 0;
-          }
+          Arrays.fill(dst, dstIdx, dstIdx + runLength, (byte) 0);
+          dstIdx += runLength;
+          runLength = 0;
+          continue;
         }
       }
 
       // Regular data processing
       if (val != 0xFF) {
         final int startIdx = srcIdx;
+        final long mask02 = 0x0202020202020202L;
+        final long mask01 = 0x0101010101010101L;
+        final long mask80 = 0x8080808080808080L;
 
-        while ((srcIdx + 4 <= srcEnd) && (dstIdx + 4 <= dstEnd)) {
-          final int word = LittleEndian.readInt32(src, srcIdx);
+        while ((srcIdx + 8 <= srcEnd) && (dstIdx + 8 <= dstEnd)) {
+          final long word = LittleEndian.readLong64(src, srcIdx);
           // Detect bytes below 2 or equal to 0xFF before lane-wise subtraction.
-          final int invalid = (((word - 0x02020202) & ~word)
-              | ((~word - 0x01010101) & word)) & 0x80808080;
+          final long invalid = (((word - mask02) & ~word)
+              | ((~word - mask01) & word)) & mask80;
 
           if (invalid != 0)
             break;
 
-          LittleEndian.writeInt32(dst, dstIdx, word - 0x01010101);
-          srcIdx += 4;
-          dstIdx += 4;
+          LittleEndian.writeLong64(dst, dstIdx, word - mask01);
+          srcIdx += 8;
+          dstIdx += 8;
         }
 
         if (srcIdx != startIdx) {
