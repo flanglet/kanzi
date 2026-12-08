@@ -119,9 +119,9 @@ public class TransformFactory {
    */
   public static final short LZPX_TYPE = 21;
   /**
-   * Reserved for future use.
+   * Represents the fused rank and zero-run length transform.
    */
-  public static final short RESERVED5 = 22;
+  public static final short FRZRLT_TYPE = 22;
 
   /**
    * Get the type of a transform based on its name.
@@ -206,6 +206,9 @@ public class TransformFactory {
 
       case "MTFT":
         return MTFT_TYPE;
+
+      case "FRZRLT":
+        return FRZRLT_TYPE;
 
       case "ZRLT":
         return ZRLT_TYPE;
@@ -313,6 +316,9 @@ public class TransformFactory {
       case MTFT_TYPE:
         ctx.put("sbrt", SBRT.MODE_MTF);
         return new SBRT(ctx);
+
+      case FRZRLT_TYPE:
+        return new FRZRLT(ctx);
 
       case ZRLT_TYPE:
         return new ZRLT(ctx);
@@ -440,6 +446,9 @@ public class TransformFactory {
 
       case MTFT_TYPE:
         return "MTFT";
+
+      case FRZRLT_TYPE:
+        return "FRZRLT";
 
       case ZRLT_TYPE:
         return "ZRLT";
