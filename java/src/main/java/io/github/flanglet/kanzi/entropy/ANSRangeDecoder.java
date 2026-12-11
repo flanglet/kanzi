@@ -43,9 +43,8 @@ public class ANSRangeDecoder implements EntropyDecoder {
   private static final int ANS_PAYLOAD_GUARD = 2 * ANS_DECODE_CHECK_INTERVAL + 2;
 
   private final InputBitStream bitstream;
-  private final int[][] freqs;
-  private final byte[][] f2s; // mapping frequency -> symbol
-  private final Symbol[][] symbols;
+  private byte[][] f2s; // mapping frequency -> symbol
+  private Symbol[][] symbols;
   private final boolean[] emptyContexts;
   private int[] packed;
   private boolean[] packedEmptyContexts;
@@ -103,19 +102,10 @@ public class ANSRangeDecoder implements EntropyDecoder {
     this.chunkSize = (int) Math.min(((long) chunkSize) << (8 * order), MAX_CHUNK_SIZE);
     this.order = order;
     final int dim = 255 * order + 1;
-    this.freqs = new int[dim][256];
-    this.f2s = new byte[dim][256];
-    this.symbols = new Symbol[dim][256];
     this.emptyContexts = new boolean[dim];
     this.buffer = new byte[0];
     this.logRange = DEFAULT_LOG_RANGE;
     this.bsVersion = 4; // old encoding
-
-    for (int i = 0; i < dim; i++) {
-      this.freqs[i] = new int[256];
-      this.f2s[i] = new byte[0];
-      this.symbols[i] = new Symbol[256];
-    }
   }
 
   /**
@@ -140,18 +130,9 @@ public class ANSRangeDecoder implements EntropyDecoder {
     this.chunkSize = (int) Math.min(((long) ckSize) << (8 * order), MAX_CHUNK_SIZE);
     this.order = order;
     final int dim = 255 * order + 1;
-    this.freqs = new int[dim][256];
-    this.f2s = new byte[dim][256];
-    this.symbols = new Symbol[dim][256];
     this.emptyContexts = new boolean[dim];
     this.buffer = new byte[0];
     this.logRange = DEFAULT_LOG_RANGE;
-
-    for (int i = 0; i < dim; i++) {
-      this.freqs[i] = new int[256];
-      this.f2s[i] = new byte[0];
-      this.symbols[i] = new Symbol[256];
-    }
   }
 
   /**
@@ -174,18 +155,9 @@ public class ANSRangeDecoder implements EntropyDecoder {
     this.chunkSize = (int) Math.min(((long) chunkSize) << (8 * order), MAX_CHUNK_SIZE);
     this.order = order;
     final int dim = 255 * order + 1;
-    this.freqs = new int[dim][256];
-    this.f2s = new byte[dim][256];
-    this.symbols = new Symbol[dim][256];
     this.emptyContexts = new boolean[dim];
     this.buffer = new byte[0];
     this.logRange = DEFAULT_LOG_RANGE;
-
-    for (int i = 0; i < dim; i++) {
-      this.freqs[i] = new int[256];
-      this.f2s[i] = new byte[0];
-      this.symbols[i] = new Symbol[256];
-    }
   }
 
   /**
@@ -209,22 +181,13 @@ public class ANSRangeDecoder implements EntropyDecoder {
     final int end = blkptr + count;
     int sizeChunk = this.chunkSize;
     int startChunk = blkptr;
-    final int endk = 255 * this.order + 1;
-
-    for (int k = 0; k < endk; k++) {
-      Symbol[] syms = this.symbols[k];
-
-      for (int i = 0; i < 256; i++)
-        syms[i] = new Symbol();
-    }
-
     Arrays.fill(this.emptyContexts, false);
     final int[] alphabet = new int[256];
 
     while (startChunk < end) {
       final int endChunk = Math.min(startChunk + sizeChunk, end);
       this.usePackedOrder1 = (this.order == 1) && (endChunk - startChunk >= ANS_PACKED_MIN_CHUNK_SIZE);
-      final int alphabetSize = this.decodeHeader(this.freqs, alphabet);
+      final int alphabetSize = this.decodeHeader(alphabet);
 
       if (alphabetSize == 0)
         return startChunk - blkptr;
@@ -422,13 +385,15 @@ public class ANSRangeDecoder implements EntropyDecoder {
 
     final int size = Math.min(this.chunkSize, end - start);
     final int extra = Math.max(size >> 3, Math.min(size, 1 << 16));
-    final int minBufSize = size + extra + ANS_PAYLOAD_GUARD;
+    final int maxPayloadSize = size + extra;
+
+    if (sz > maxPayloadSize)
+      return false;
+
+    final int minBufSize = sz + ANS_PAYLOAD_GUARD;
 
     if (this.buffer.length < minBufSize)
       this.buffer = new byte[minBufSize];
-
-    if (sz > this.buffer.length - ANS_PAYLOAD_GUARD)
-      return false;
 
     // Keep a small, zeroed guard after the declared payload. The hot symbol
     // loop validates payload consumption only at batched boundaries.
@@ -616,7 +581,7 @@ public class ANSRangeDecoder implements EntropyDecoder {
    * @throws BitStreamException If an invalid bitstream is encountered (e.g., incorrect range,
    *         frequency, or alphabet size).
    */
-  protected int decodeHeader(int[][] frequencies, int[] alphabet) {
+  protected int decodeHeader(int[] alphabet) {
     final int logRange = (int) (8 + this.bitstream.readBits(3));
 
     if ((this.order == 1) && (logRange != this.logRange))
@@ -635,12 +600,27 @@ public class ANSRangeDecoder implements EntropyDecoder {
     final boolean packed = (this.bsVersion != 1) && (((this.order == 0) && (this.logRange == 12))
         || (this.usePackedOrder1 && (this.logRange == 11)));
 
-    if (packed && (this.packed == null)) {
-      this.packed = new int[dim * scale];
+    if (packed) {
+      if (this.packed == null) {
+        this.packed = new int[dim * scale];
 
-      if (this.order == 1)
-        this.packedEmptyContexts = new boolean[dim];
+        if (this.order == 1)
+          this.packedEmptyContexts = new boolean[dim];
+      }
+    } else if (this.symbols == null) {
+      this.f2s = new byte[dim][];
+      this.symbols = new Symbol[dim][256];
+
+      for (int k = 0; k < dim; k++) {
+        this.f2s[k] = new byte[0];
+        final Symbol[] syms = this.symbols[k];
+
+        for (int i = 0; i < 256; i++)
+          syms[i] = new Symbol();
+      }
     }
+
+    final int[] f = new int[256];
 
     for (int k = 0; k < dim; k++) {
       int alphabetSize = EntropyUtils.decodeAlphabet(this.bitstream, alphabet);
@@ -677,8 +657,6 @@ public class ANSRangeDecoder implements EntropyDecoder {
 
       while (1 << llr <= this.logRange)
         llr++;
-
-      final int[] f = frequencies[k];
 
       if ((packed == false) && (this.f2s[k].length < scale))
         this.f2s[k] = new byte[scale];
@@ -723,8 +701,8 @@ public class ANSRangeDecoder implements EntropyDecoder {
 
       f[alphabet[0]] = scale - sum;
       sum = 0;
-      final Symbol[] symb = this.symbols[k];
-      final byte[] freq2sym = this.f2s[k];
+      final Symbol[] symb = packed ? null : this.symbols[k];
+      final byte[] freq2sym = packed ? null : this.f2s[k];
 
       // Only frequencies just read from this header are needed.
       for (int i = 0; i < alphabetSize; i++) {
