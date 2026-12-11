@@ -31,6 +31,14 @@ import io.github.flanglet.kanzi.SliceByteArray;
  */
 public class SRT implements ByteTransform {
   private static final int MAX_HEADER_SIZE = 5 * 256;
+  private static final long[] KEEP_MASK = {
+      0xFFFFFFFFFFFFFF00L, 0xFFFFFFFFFFFF0000L, 0xFFFFFFFFFF000000L, 0xFFFFFFFF00000000L,
+      0xFFFFFF0000000000L, 0xFFFF000000000000L, 0xFF00000000000000L, 0x0000000000000000L
+  };
+  private static final long[] SHIFT_MASK = {
+      0x0000000000000000L, 0x00000000000000FFL, 0x000000000000FFFFL, 0x0000000000FFFFFFL,
+      0x00000000FFFFFFFFL, 0x000000FFFFFFFFFFL, 0x0000FFFFFFFFFFFFL, 0x00FFFFFFFFFFFFFFL
+  };
 
   private final int[] freqs;
   private final byte[] symbols;
@@ -247,7 +255,10 @@ public class SRT implements ByteTransform {
       _bucketEnds[c] = bucketPos;
     }
 
-    int c = _r2s[0];
+    long r07 = (_r2s[0] & 0xFFL) | ((_r2s[1] & 0xFFL) << 8) | ((_r2s[2] & 0xFFL) << 16)
+        | ((_r2s[3] & 0xFFL) << 24) | ((_r2s[4] & 0xFFL) << 32) | ((_r2s[5] & 0xFFL) << 40)
+        | ((_r2s[6] & 0xFFL) << 48) | ((_r2s[7] & 0xFFL) << 56);
+    int c = (int) (r07 & 0xFFL);
     final byte[] dst = output.array;
     final int dstIdx = output.index;
 
@@ -276,13 +287,21 @@ public class SRT implements ByteTransform {
           return false;
 
         _buckets[c]++;
-        System.arraycopy(_r2s, 1, _r2s, 0, r);
-        _r2s[r] = c;
-        c = _r2s[0];
+        if (r < 8) {
+          r07 = (r07 & KEEP_MASK[r]) | ((r07 >>> 8) & SHIFT_MASK[r]) | (((long) c) << (r << 3));
+        } else {
+          r07 = (r07 >>> 8) | ((_r2s[8] & 0xFFL) << 56);
+          if (r > 8)
+            System.arraycopy(_r2s, 9, _r2s, 8, r - 8);
+          _r2s[r] = c;
+        }
+        c = (int) (r07 & 0xFFL);
       } else if (nbSymbols > 1) {
         nbSymbols--;
-        System.arraycopy(_r2s, 1, _r2s, 0, nbSymbols);
-        c = _r2s[0];
+        r07 = (r07 >>> 8) | ((_r2s[8] & 0xFFL) << 56);
+        if (nbSymbols > 8)
+          System.arraycopy(_r2s, 9, _r2s, 8, nbSymbols - 8);
+        c = (int) (r07 & 0xFFL);
       }
     }
 
