@@ -31,6 +31,14 @@ import io.github.flanglet.kanzi.SliceByteArray;
  */
 public class SRT implements ByteTransform {
   private static final int MAX_HEADER_SIZE = 5 * 256;
+  private static final long[] FWD_KEEP_MASK = {
+      0xFFFFFFFFFFFFFFFFL, 0xFFFFFFFFFFFF0000L, 0xFFFFFFFFFF000000L, 0xFFFFFFFF00000000L,
+      0xFFFFFF0000000000L, 0xFFFF000000000000L, 0xFF00000000000000L, 0x0000000000000000L
+  };
+  private static final long[] FWD_SHIFT_MASK = {
+      0x0000000000000000L, 0x000000000000FF00L, 0x0000000000FFFF00L, 0x00000000FFFFFF00L,
+      0x000000FFFFFFFF00L, 0x0000FFFFFFFFFF00L, 0x00FFFFFFFFFFFF00L, 0xFFFFFFFFFFFFFF00L
+  };
   private static final long[] KEEP_MASK = {
       0xFFFFFFFFFFFFFF00L, 0xFFFFFFFFFFFF0000L, 0xFFFFFFFFFF000000L, 0xFFFFFFFF00000000L,
       0xFFFFFF0000000000L, 0xFFFF000000000000L, 0xFF00000000000000L, 0x0000000000000000L
@@ -140,23 +148,44 @@ public class SRT implements ByteTransform {
     final int dstIdx = output.index;
     final byte[] dst = output.array;
 
+    // Keep r2s[0..7] in a register; s2r is only maintained for ranks >= 8.
+    long r07 = (_r2s[0] & 0xFFL) | ((_r2s[1] & 0xFFL) << 8) | ((_r2s[2] & 0xFFL) << 16)
+        | ((_r2s[3] & 0xFFL) << 24) | ((_r2s[4] & 0xFFL) << 32) | ((_r2s[5] & 0xFFL) << 40)
+        | ((_r2s[6] & 0xFFL) << 48) | ((_r2s[7] & 0xFFL) << 56);
+
     // encoding
     for (int i = input.index; i < srcEnd;) {
       final int c = src[i] & 0xFF;
-      int r = _s2r[c] & 0xFF;
       int p = _buckets[c];
-      dst[dstIdx + p] = (byte) r;
-      p++;
 
-      if (r != 0) {
-        do {
-          _r2s[r] = _r2s[r - 1];
-          _s2r[_r2s[r]] = r;
-          r--;
-        } while (r != 0);
+      if (c == (int) (r07 & 0xFFL)) {
+        dst[dstIdx + p] = 0;
+        p++;
+      } else {
+        final long x = r07 ^ ((long) c * 0x0101010101010101L);
+        final long m = (x - 0x0101010101010101L) & ~x & 0x8080808080808080L;
 
-        _r2s[0] = c;
-        _s2r[c] = 0;
+        if (m != 0) {
+          final int r = Long.numberOfTrailingZeros(m) >>> 3;
+          dst[dstIdx + p] = (byte) r;
+          p++;
+          r07 = (r07 & FWD_KEEP_MASK[r]) | ((r07 << 8) & FWD_SHIFT_MASK[r]) | (long) c;
+        } else {
+          final int r = _s2r[c] & 0xFF;
+          dst[dstIdx + p] = (byte) r;
+          p++;
+          final int evicted = (int) (r07 >>> 56);
+          r07 = (r07 << 8) | (long) c;
+
+          for (int k = r; k > 8; k--) {
+            final int t = _r2s[k - 1];
+            _r2s[k] = t;
+            _s2r[t] = k;
+          }
+
+          _r2s[8] = evicted;
+          _s2r[evicted] = 8;
+        }
       }
 
       i++;
