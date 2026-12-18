@@ -18,6 +18,7 @@
 
 package io.github.flanglet.kanzi.transform;
 
+import java.util.Arrays;
 import java.util.Map;
 import io.github.flanglet.kanzi.ByteTransform;
 import io.github.flanglet.kanzi.Global;
@@ -170,6 +171,7 @@ public final class LZCodec implements ByteTransform {
     private byte[] mBuf;
     private byte[] mLenBuf;
     private byte[] tkBuf;
+    private byte[] litLenBuf;
     private final boolean extra;
     private final Map<String, Object> ctx;
     private int bsVersion;
@@ -184,9 +186,10 @@ public final class LZCodec implements ByteTransform {
       this.mBuf = new byte[0];
       this.mLenBuf = new byte[0];
       this.tkBuf = new byte[0];
+      this.litLenBuf = new byte[0];
       this.extra = false;
       this.ctx = null;
-      this.bsVersion = 6;
+      this.bsVersion = 8;
     }
 
     /**
@@ -201,10 +204,11 @@ public final class LZCodec implements ByteTransform {
       this.mBuf = new byte[0];
       this.mLenBuf = new byte[0];
       this.tkBuf = new byte[0];
+      this.litLenBuf = new byte[0];
       this.extra = (ctx == null) ? false
           : (short) ctx.getOrDefault("lz", TransformFactory.LZ_TYPE) == TransformFactory.LZX_TYPE;
       this.ctx = ctx;
-      this.bsVersion = (ctx == null) ? 6 : (int) ctx.getOrDefault("bsVersion", 6);
+      this.bsVersion = (ctx == null) ? 8 : (int) ctx.getOrDefault("bsVersion", 8);
     }
 
     /**
@@ -311,8 +315,7 @@ public final class LZCodec implements ByteTransform {
       // 2. Reserve the last 18 input bytes as a safe literal tail.
       // 3. At each position:
       //    - hash the current position;
-      //    - test the two repeat distances at srcIdx + 1;
-      //    - if no repeat match is found, test the latest hash candidate at srcIdx;
+      //    - test the repeat distances and hash candidates;
       //    - optionally test matches at srcIdx + 1 and srcIdx + 2;
       //    - extend the selected match backwards to reduce the literal run.
       // 4. Emit the literal length, repeat or explicit distance, match length,
@@ -320,12 +323,12 @@ public final class LZCodec implements ByteTransform {
       // 5. Insert sampled positions covered by the match into the hash table.
       // 6. Append the final literals and concatenate the staging buffers.
       if (input.length == 0)
-      return true;
+        return true;
 
-    if ((input.index < 0) || (output.index < 0) || (input.length < 0)
-        || ((long) input.index + input.length > input.array.length)
-        || (output.index > output.array.length))
-      return false;
+      if ((input.index < 0) || (output.index < 0) || (input.length < 0)
+          || ((long) input.index + input.length > input.array.length)
+          || (output.index > output.array.length))
+        return false;
 
       final int count = input.length;
 
@@ -339,8 +342,7 @@ public final class LZCodec implements ByteTransform {
       if (this.hashes.length == 0) {
         this.hashes = (this.extra == true) ? new int[1 << HASH_LOG2] : new int[1 << HASH_LOG1];
       } else {
-        for (int i = 0; i < this.hashes.length; i++)
-          this.hashes[i] = 0;
+        java.util.Arrays.fill(this.hashes, 0);
       }
 
       final int minBufSize = Math.max(count / 4, 256);
@@ -354,13 +356,18 @@ public final class LZCodec implements ByteTransform {
       if (this.tkBuf.length < minBufSize)
         this.tkBuf = new byte[minBufSize];
 
+      if (this.litLenBuf.length < minBufSize)
+        this.litLenBuf = new byte[minBufSize];
+
+      final boolean splitLitLen = (this.bsVersion >= 8);
       final int srcIdx0 = input.index;
       final int dstIdx0 = output.index;
       final byte[] src = input.array;
       final byte[] dst = output.array;
       final int srcEnd = srcIdx0 + count - 16 - 2;
-      final int maxDist = (srcEnd < 4 * MAX_DISTANCE1) ? MAX_DISTANCE1 : MAX_DISTANCE2;
-      dst[dstIdx0 + 12] = (maxDist == MAX_DISTANCE1) ? (byte) 0 : (byte) 1;
+      final int maxDist = ((count - 16 - 2) < 4 * MAX_DISTANCE1) ? MAX_DISTANCE1 : MAX_DISTANCE2;
+      final int hdrIdx = splitLitLen ? 17 : 13;
+      dst[dstIdx0 + hdrIdx - 1] = (maxDist == MAX_DISTANCE1) ? (byte) 0 : (byte) 1;
       int mm = MIN_MATCH4;
 
       if (this.ctx != null) {
@@ -374,14 +381,15 @@ public final class LZCodec implements ByteTransform {
         }
       }
 
-      // dst[12] = 0000MMMD (4 bits + 3 bits minMatch + 1 bit max distance)
-      dst[dstIdx0 + 12] |= (byte) (((mm - 2) & 0x07) << 1); // minMatch in [2..9]
+      // dst[hdrIdx - 1] = 0000MMMD (4 bits + 3 bits minMatch + 1 bit max distance)
+      dst[dstIdx0 + hdrIdx - 1] |= (byte) (((mm - 2) & 0x07) << 1); // minMatch in [2..9]
       final int minMatch = mm;
       int srcIdx = srcIdx0;
       int anchor = srcIdx0;
-      int dstIdx = dstIdx0 + 13;
+      int dstIdx = dstIdx0 + hdrIdx;
       int mIdx = 0;
       int mLenIdx = 0;
+      int litLenIdx = 0;
       int tkIdx = 0;
       int[] repd = new int[] {count, count};
       int repIdx = 0;
@@ -392,32 +400,29 @@ public final class LZCodec implements ByteTransform {
         final long word0 = Memory.LittleEndian.readLong64(src, srcIdx);
         final long word1 = word0 >>> 8;
         final long word2 = word1 >>> 8;
+        final int srcIdx1 = srcIdx + 1;
+        final int minRef = Math.max(srcIdx - maxDist, srcIdx0);
         final int h0 = hash(word0);
         final int ref0 = this.hashes[h0];
         this.hashes[h0] = srcIdx;
-        final int srcIdx1 = srcIdx + 1;
         int ref = srcIdx1 - repd[repIdx];
-        final int minRef = Math.max(srcIdx - maxDist, srcIdx0);
 
         // Check repd first
-        if ((ref > minRef) && (differentInts(src, ref, srcIdx1) == false)) {
+        if ((ref > minRef) && (differentInts(src, srcIdx1, ref) == false)) {
           bestLen = findMatch(src, srcIdx1, ref, Math.min(srcEnd - srcIdx1, MAX_MATCH));
-        }
-        else {
+        } else {
           ref = srcIdx1 - repd[repIdx ^ 1];
 
-          if ((ref > minRef) && (differentInts(src, ref, srcIdx1) == false)) {
+          if ((ref > minRef) && (differentInts(src, srcIdx1, ref) == false))
             bestLen = findMatch(src, srcIdx1, ref, Math.min(srcEnd - srcIdx1, MAX_MATCH));
-          }
         }
 
         if (bestLen < minMatch) {
           // Check match at position in hash table
           ref = ref0;
 
-          if ((ref > minRef) && (differentInts(src, ref, srcIdx) == false)) {
+          if ((ref > minRef) && (differentInts(src, srcIdx, ref) == false))
             bestLen = findMatch(src, srcIdx, ref, Math.min(srcEnd - srcIdx, MAX_MATCH));
-          }
 
           // No good match ?
           if (bestLen < minMatch) {
@@ -427,14 +432,14 @@ public final class LZCodec implements ByteTransform {
             continue;
           }
 
-          if ((ref != srcIdx - repd[0]) && (ref != srcIdx - repd[1])) {
+          if ((srcIdx - ref != repd[0]) && (srcIdx - ref != repd[1])) {
             // Check if better match at next position
             final int h1 = hash(word1);
             final int ref1 = this.hashes[h1];
             this.hashes[h1] = srcIdx1;
 
             if ((ref1 > minRef + 1)
-                && (differentInts(src, ref1 + bestLen - 3, srcIdx1 + bestLen - 3) == false)) {
+                && (differentInts(src, srcIdx1 + bestLen - 3, ref1 + bestLen - 3) == false)) {
               final int maxMatch = Math.min(srcEnd - srcIdx1, MAX_MATCH);
               final int bestLen1 = findMatch(src, srcIdx1, ref1, maxMatch);
 
@@ -446,18 +451,17 @@ public final class LZCodec implements ByteTransform {
               }
             }
 
-            if (this.extra == true) {
+            if (this.extra) {
               final int srcIdx2 = srcIdx1 + 1;
               final int h2 = hash(word2);
               final int ref2 = this.hashes[h2];
               this.hashes[h2] = srcIdx2;
 
               if ((ref2 > minRef + 2)
-                  && (differentInts(src, ref2 + bestLen - 3, srcIdx2 + bestLen - 3) == false)) {
+                  && (differentInts(src, srcIdx2 + bestLen - 3, ref2 + bestLen - 3) == false)) {
                 final int maxMatch = Math.min(srcEnd - srcIdx2, MAX_MATCH);
                 final int bestLen2 = findMatch(src, srcIdx2, ref2, maxMatch);
 
-                // Select best match
                 if (bestLen2 >= bestLen) {
                   ref = ref2;
                   bestLen = bestLen2;
@@ -468,7 +472,7 @@ public final class LZCodec implements ByteTransform {
           }
 
           // Extend backwards
-          while ((srcIdx > anchor) && (ref > 0) && (src[srcIdx - 1] == src[ref - 1])) {
+          while ((srcIdx > anchor) && (ref > srcIdx0) && (src[srcIdx - 1] == src[ref - 1])) {
             bestLen++;
             ref--;
             srcIdx--;
@@ -482,8 +486,7 @@ public final class LZCodec implements ByteTransform {
         } else {
           if ((bestLen >= MAX_MATCH) || (src[srcIdx] != src[ref - 1])) {
             srcIdx++;
-          final int h1 = hash(word1);
-            this.hashes[h1] = srcIdx;
+            this.hashes[hash(word1)] = srcIdx;
           } else {
             bestLen++;
             ref--;
@@ -563,7 +566,11 @@ public final class LZCodec implements ByteTransform {
               return false;
 
             this.tkBuf[tkIdx++] = (byte) ((7 << 5) | token);
-            dstIdx = emitLength(dst, dstIdx, litLen - 7);
+
+            if (splitLitLen)
+              litLenIdx = emitLength(this.litLenBuf, litLenIdx, litLen - 7);
+            else
+              dstIdx = emitLength(dst, dstIdx, litLen - 7);
           } else {
             this.tkBuf[tkIdx++] = (byte) ((litLen << 5) | token);
           }
@@ -582,53 +589,71 @@ public final class LZCodec implements ByteTransform {
 
         // Fill this.hashes and update positions. The current position was already
         // inserted above; sample four positions out of every eight (offsets
-        // 0, 3, 5, and 6; two even and two odd) to reduce hash-table work
+        // 1, 3, 5, and 7) to reduce hash-table work
         // while retaining coverage.
         anchor = srcIdx + bestLen;
-
         int hashIdx = srcIdx + 1;
 
         while (hashIdx + 6 < anchor) {
           this.hashes[hash(src, hashIdx)] = hashIdx;
-          this.hashes[hash(src, hashIdx + 3)] = hashIdx + 3;
-          this.hashes[hash(src, hashIdx + 5)] = hashIdx + 5;
+          this.hashes[hash(src, hashIdx + 2)] = hashIdx + 2;
+          this.hashes[hash(src, hashIdx + 4)] = hashIdx + 4;
           this.hashes[hash(src, hashIdx + 6)] = hashIdx + 6;
           hashIdx += 8;
         }
 
         this.hashes[hash(src, anchor - 4)] = anchor - 4;
+        this.hashes[hash(src, anchor - 3)] = anchor - 3;
         this.hashes[hash(src, anchor - 2)] = anchor - 2;
         this.hashes[hash(src, anchor - 1)] = anchor - 1;
-
         srcIdx = anchor;
       }
 
       // Emit last literals
-      final int litLen = count - anchor;
+      final int litLen = (srcIdx0 + count) - anchor;
 
-      if (dstIdx + litLen + tkIdx + mIdx + mLenIdx >= output.index + count)
+      if ((dstIdx - dstIdx0) + litLen + tkIdx + mIdx + mLenIdx + litLenIdx
+          + ((litLen >= 7) ? 4 : 0) >= count)
         return false;
 
       if (litLen >= 7) {
         this.tkBuf[tkIdx++] = (byte) (7 << 5);
-        dstIdx = emitLength(dst, dstIdx, litLen - 7);
+
+        if (splitLitLen)
+          litLenIdx = emitLength(this.litLenBuf, litLenIdx, litLen - 7);
+        else
+          dstIdx = emitLength(dst, dstIdx, litLen - 7);
       } else {
         this.tkBuf[tkIdx++] = (byte) (litLen << 5);
       }
 
       System.arraycopy(src, anchor, dst, dstIdx, litLen);
       dstIdx += litLen;
+      final int relDstIdx = dstIdx - dstIdx0;
 
-      // Emit buffers: literals + tokens + matches
-      Memory.LittleEndian.writeInt32(dst, dstIdx0, dstIdx);
+      if (relDstIdx + tkIdx + mIdx + mLenIdx + litLenIdx >= count)
+        return false;
+
+      // Emit buffers: literals + tokens + matches (+ mLen + litLen in bsVersion >= 8)
+      Memory.LittleEndian.writeInt32(dst, dstIdx0, relDstIdx);
       Memory.LittleEndian.writeInt32(dst, dstIdx0 + 4, tkIdx);
       Memory.LittleEndian.writeInt32(dst, dstIdx0 + 8, mIdx);
+
+      if (splitLitLen)
+        Memory.LittleEndian.writeInt32(dst, dstIdx0 + 12, mLenIdx);
+
       System.arraycopy(this.tkBuf, 0, dst, dstIdx, tkIdx);
       dstIdx += tkIdx;
       System.arraycopy(this.mBuf, 0, dst, dstIdx, mIdx);
       dstIdx += mIdx;
       System.arraycopy(this.mLenBuf, 0, dst, dstIdx, mLenIdx);
       dstIdx += mLenIdx;
+
+      if (splitLitLen) {
+        System.arraycopy(this.litLenBuf, 0, dst, dstIdx, litLenIdx);
+        dstIdx += litLenIdx;
+      }
+
       input.index += count;
       output.index = dstIdx;
       return (dstIdx - dstIdx0) <= count - (count / 100);
@@ -664,7 +689,212 @@ public final class LZCodec implements ByteTransform {
       if (this.bsVersion < 7)
         return inverseV6(input, output);
 
-      return inverseV7(input, output);
+      if (this.bsVersion < 8)
+        return inverseV7(input, output);
+
+      return inverseV8(input, output);
+    }
+
+    /**
+     * <p>
+     * Decodes the provided data in the source slice and puts the result in the destination slice
+     * (version 8).
+     * </p>
+     *
+     * @param input The source slice of bytes.
+     * @param output The destination slice of bytes.
+     * @return {@code true} if the decoding was successful, {@code false} otherwise.
+     */
+    public boolean inverseV8(SliceByteArray input, SliceByteArray output) {
+      if (input.length == 0)
+        return true;
+
+      if ((input.index < 0) || (output.index < 0) || (input.length < 0)
+          || ((long) input.index + input.length > input.array.length)
+          || (output.index > output.array.length))
+        return false;
+
+      if (input.length < 17)
+        return false;
+
+      if ((input.array.length - input.index < READ_LENGTH_GUARD)
+          || (input.length > input.array.length - input.index - READ_LENGTH_GUARD))
+        return false;
+
+      final int count = input.length;
+      final int srcIdx0 = input.index;
+      final int dstIdx0 = output.index;
+      final byte[] src = input.array;
+      final byte[] dst = output.array;
+      final int dstEnd = dst.length - 16;
+      final int tkOffset = Memory.LittleEndian.readInt32(src, srcIdx0);
+      final int tkLen = Memory.LittleEndian.readInt32(src, srcIdx0 + 4);
+      final int mLenB = Memory.LittleEndian.readInt32(src, srcIdx0 + 8);
+
+      if ((tkOffset < 17) || (tkOffset > count) || (tkLen < 0) || (tkLen > count - tkOffset)
+          || (mLenB < 0) || (mLenB > count - tkOffset - tkLen))
+        return false;
+
+      final int rem = count - tkOffset - tkLen - mLenB;
+      final int mLenLen = Memory.LittleEndian.readInt32(src, srcIdx0 + 12);
+
+      if ((mLenLen < 0) || (mLenLen > rem))
+        return false;
+
+      int tkIdx = srcIdx0 + tkOffset;
+      int mIdx = tkIdx + tkLen;
+      int mLenIdx = mIdx + mLenB;
+      int litLenIdx = mLenIdx + mLenLen;
+      final int tokenEnd = mIdx;
+      final int matchEnd = mLenIdx;
+      final int mLenEnd = litLenIdx;
+      final int srcEnd = tkIdx - 13;
+      final int litEnd = tkIdx;
+      final int maxDist = ((src[srcIdx0 + 16] & 1) == 0) ? MAX_DISTANCE1 : MAX_DISTANCE2;
+      final int minMatch = ((src[srcIdx0 + 16] >> 1) & 0x07) + 2;
+      int srcIdx = srcIdx0 + 17;
+      int dstIdx = dstIdx0;
+      int repd0 = count;
+      int repd1 = count;
+      SliceByteArray sba1 = new SliceByteArray(src, litLenIdx);
+      SliceByteArray sba2 = new SliceByteArray(src, mLenIdx);
+
+      while (true) {
+        if (tkIdx >= tokenEnd) {
+          input.index = srcIdx;
+          output.index = dstIdx;
+          return false;
+        }
+
+        final int token = src[tkIdx++] & 0xFF;
+
+        // Get match length and distance
+        int mLen, dist;
+        final int f = token & 0x18;
+
+        if (f == 0) {
+          // Repetition distance, read mLen fully outside of token
+          mLen = token & 0x03;
+
+          if (mLen == 3) {
+            if (mLenIdx >= mLenEnd)
+              return false;
+
+            sba2.index = mLenIdx;
+            mLen += minMatch + readLength(sba2);
+            mLenIdx = sba2.index;
+
+            if (mLenIdx > mLenEnd)
+              return false;
+          } else {
+            mLen += minMatch;
+          }
+
+          dist = ((token & 0x04) == 0) ? repd0 : repd1;
+        } else {
+          // Read mLen remainder (if any) outside of token
+          mLen = token & 0x07;
+
+          if (mLen == 7) {
+            if (mLenIdx >= mLenEnd)
+              return false;
+
+            sba2.index = mLenIdx;
+            mLen += minMatch + readLength(sba2);
+            mLenIdx = sba2.index;
+
+            if (mLenIdx > mLenEnd)
+              return false;
+          } else {
+            mLen += minMatch;
+          }
+
+          final int width = (token >> 3) & 3;
+
+          if (width > matchEnd - mIdx)
+            return false;
+
+          final int value = Memory.BigEndian.readInt32(src, mIdx);
+          dist = (value >>> (32 - (token & 0x18))) + DIST_BIAS[width];
+          mIdx += width;
+        }
+
+        if (token >= 32) {
+          // Get literal length
+          final int litLen;
+
+          if (token >= 0xE0) {
+            if (litLenIdx >= srcIdx0 + count) {
+              input.index = srcIdx;
+              output.index = dstIdx;
+              return false;
+            }
+
+            sba1.index = litLenIdx;
+            litLen = 7 + readLength(sba1);
+            litLenIdx = sba1.index;
+
+            if (litLenIdx > srcIdx0 + count)
+              return false;
+          } else {
+            litLen = token >> 5;
+          }
+
+          if ((litLen > dstEnd - dstIdx) || (litLen > litEnd - srcIdx)) {
+            input.index = srcIdx;
+            output.index = dstIdx;
+            return false;
+          }
+
+          // Emit literals
+          if (srcIdx + litLen >= srcEnd) {
+            System.arraycopy(src, srcIdx, dst, dstIdx, litLen);
+          } else {
+            emitLiterals(src, srcIdx, dst, dstIdx, litLen);
+          }
+
+          srcIdx += litLen;
+          dstIdx += litLen;
+
+          if (srcIdx >= srcEnd)
+            break;
+        }
+
+        repd1 = repd0;
+        repd0 = dist;
+        final int mEnd = dstIdx + mLen;
+        int ref = dstIdx - dist;
+
+        // Sanity check
+        if ((ref < dstIdx0) || (dist > maxDist) || (mEnd > dstEnd)) {
+          input.index = srcIdx;
+          output.index = dstIdx;
+          return false;
+        }
+
+        // Copy match
+        if (dist >= 16) {
+          do {
+            // The stream decoder supplies trailing padding for this 16-byte copy,
+            // which may write up to 15 bytes past mEnd.
+            System.arraycopy(dst, ref, dst, dstIdx, 16);
+            ref += 16;
+            dstIdx += 16;
+          } while (dstIdx < mEnd);
+        } else if (dist == 1) {
+          Arrays.fill(dst, dstIdx, mEnd, dst[ref]);
+        } else {
+          for (int i = 0; i < mLen; i++)
+            dst[dstIdx + i] = dst[ref + i];
+        }
+
+        dstIdx = mEnd;
+      }
+
+      output.index = dstIdx;
+      input.index = srcIdx0 + count;
+      return (srcIdx == litEnd) && (tkIdx == tokenEnd) && (mIdx == matchEnd)
+          && (mLenIdx == mLenEnd) && (litLenIdx == srcIdx0 + count);
     }
 
     /**
@@ -1290,10 +1520,22 @@ public final class LZCodec implements ByteTransform {
       if ((count < MIN_BLOCK_LENGTH) || (output.length - output.index < getMaxEncodedLength(count)))
         return false;
 
-      if (this.hashes.length == 0)
-        this.hashes = new int[1 << HASH_LOG];
+      int hashLog = HASH_LOG;
 
-      java.util.Arrays.fill(this.hashes, -1);
+      if (count <= 2048)
+        hashLog = 12;
+      else if (count <= 16384)
+        hashLog = 15;
+      else if (count <= 131072)
+        hashLog = 17;
+
+      final int hashSize = 1 << hashLog;
+      final int hashShift = 64 - hashLog;
+
+      if (this.hashes.length < hashSize)
+        this.hashes = new int[hashSize];
+
+      java.util.Arrays.fill(this.hashes, 0, hashSize, -1);
 
       final int srcIdx0 = input.index;
       final int dstIdx0 = output.index;
@@ -1311,15 +1553,19 @@ public final class LZCodec implements ByteTransform {
         int ref = -1;
         final int startPos = pos;
         final long currentWord = Memory.LittleEndian.readLong64(src, srcIdx0 + pos);
-        final int h = hash(currentWord);
+        final int h = hash(currentWord, hashShift);
         final int candidate = this.hashes[h];
         final int pos1 = startPos + 1;
         final long nextWord = currentWord >>> 8;
         final int refAtPos1 = pos1 - repeat;
-        final boolean matchAtPos1 = (repeat >= MIN_DISTANCE) && (repeat <= pos1)
+        boolean matchAtPos1 = (repeat >= MIN_DISTANCE) && (repeat <= pos1)
             && equals6(nextWord, src, srcIdx0 + refAtPos1);
 
+        // Try only the repeat distance at the next position before the current hash.
         if (matchAtPos1) {
+          if (pos - candidate >= MIN_DISTANCE)
+            this.hashes[h] = pos;
+
           pos = pos1;
           ref = refAtPos1;
         } else {
@@ -1328,6 +1574,8 @@ public final class LZCodec implements ByteTransform {
               && equals6(currentWord, src, srcIdx0 + candidate);
 
           if (!prefixMatch) {
+            // Keep a matching candidate while it is too close to encode; later
+            // positions may use it once its distance reaches MIN_DISTANCE.
             this.hashes[h] = pos;
           } else if (candidateDistance >= MIN_DISTANCE) {
             this.hashes[h] = pos;
@@ -1341,31 +1589,70 @@ public final class LZCodec implements ByteTransform {
           }
         }
 
+        // Use the pos+1 bound for both searches to avoid recomputing it.
         final int remaining = srcEnd - startPos;
         final int maxMatch = Math.min(remaining - 1, MAX_MATCH);
         int length = findMatch(src, srcIdx0 + pos, srcIdx0 + ref, maxMatch);
 
+        // If startPos also has a valid hash candidate, prefer it when it yields a longer match.
+        if (matchAtPos1) {
+          final int candidateDistance = startPos - candidate;
+
+          if ((candidate >= 0) && (candidateDistance >= MIN_DISTANCE)
+              && (candidateDistance <= maxDistance)
+              && equal4(src, srcIdx0 + startPos + length - 3, srcIdx0 + candidate + length - 3)
+              && equals6(currentWord, src, srcIdx0 + candidate)) {
+            final int length0 = findMatch(src, srcIdx0 + startPos, srcIdx0 + candidate, maxMatch);
+
+            if (length0 > length + 1) {
+              pos = startPos;
+              ref = candidate;
+              length = length0;
+              matchAtPos1 = false;
+            }
+          }
+        }
+
+        // Probe the next position and prefer an equally long match there,
+        // since it reaches one byte farther. Keep the mandatory literal tail.
         if (length < remaining) {
-          final int h1 = hash(nextWord);
+          final int h1 = hash(nextWord, hashShift);
           final int candidate1 = this.hashes[h1];
           final int candidateDistance1 = pos1 - candidate1;
+
+          // Hash entries always refer to previously scanned positions.
           final boolean prefixMatch1 = (candidate1 >= 0) && (candidateDistance1 <= maxDistance)
               && equals6(nextWord, src, srcIdx0 + candidate1);
 
           if (candidateDistance1 >= MIN_DISTANCE) {
             this.hashes[h1] = pos1;
 
+            // Test the last four bytes before extending a competing match.
             if (prefixMatch1 && equal4(src, srcIdx0 + pos1 + length - 3,
                 srcIdx0 + candidate1 + length - 3)) {
               final int length1 = findMatch(src, srcIdx0 + pos1, srcIdx0 + candidate1, maxMatch);
+              boolean take1 = (length1 > length + 3);
 
-              if (length1 >= length) {
+              if (!take1) {
+                final int v0 = (pos - ref) - MIN_DISTANCE;
+                final int w0 = (matchAtPos1) ? 0 : ((v0 < 1024) ? 1 : ((v0 < 262144) ? 2 : 3));
+                final int v1 = candidateDistance1 - MIN_DISTANCE;
+                final int w1 = (candidateDistance1 == repeat) ? 0
+                    : ((v1 < 1024) ? 1 : ((v1 < 262144) ? 2 : 3));
+                final int penalty = ((w1 > w0) ? w1 - w0 : 0)
+                    + (((pos == anchor) && !matchAtPos1) ? 1 : 0);
+                take1 = (length1 > length + penalty);
+              }
+
+              if (take1) {
                 pos = pos1;
                 ref = candidate1;
                 length = length1;
               }
             }
           } else if (!prefixMatch1) {
+            // Keep a matching candidate while it is too close to encode;
+            // later positions may use it once its distance reaches MIN_DISTANCE.
             this.hashes[h1] = pos1;
           }
         }
@@ -1379,14 +1666,20 @@ public final class LZCodec implements ByteTransform {
 
         final int literals = pos - anchor;
 
+        // Token bits    Meaning
+        // 0011MMMM      Repeat-distance match.
+        // 00LLLLLL      For tokens 0x00..0x2E, literal count = LLLLLL + 1 (1..47 bytes).
+        //               Token 0x2F is followed by an encoded length N for 48 + N literals.
+        // FFDDMMMM      Explicit-distance match (FF=01,10,11); FF selects
+        //               1-3 distance bytes and DD holds the low two bits of (distance - 8).
         if (literals > 0) {
           if (literals < 48) {
-            dst[dstIdx0 + encoded++] = (byte) (literals + 15);
+            dst[dstIdx0 + encoded++] = (byte) (literals - 1);
           } else {
             if (literals >= (1 << 24))
               return false;
 
-            dst[dstIdx0 + encoded++] = (byte) 0x3F;
+            dst[dstIdx0 + encoded++] = (byte) 0x2F;
             encoded += writeLength(dst, dstIdx0 + encoded, literals - 48);
           }
 
@@ -1394,13 +1687,20 @@ public final class LZCodec implements ByteTransform {
           encoded += literals;
         }
 
+        // For either match type, MMMM=0..14 means length 6..20; MMMM=15
+        // adds an extension for (length - 21).
         final int lenExtra = length - MIN_MATCH;
         final int lenNibble = (lenExtra < 15) ? lenExtra : 15;
         final int distance = pos - ref;
 
         if (distance == repeat) {
-          dst[dstIdx0 + encoded++] = (byte) lenNibble;
+          // Repeat match token 0011MMMM: reuse the last match distance.
+          // The fixed prefix is a type marker, not encoded distance bits.
+          dst[dstIdx0 + encoded++] = (byte) (0x30 | lenNibble);
         } else {
+          // Pack (distance - 8): low two bits in DD, remaining bits in
+          // 1/2/3 little-endian bytes. One byte covers distances 8..1031;
+          // two cover 1032..262151; larger distances use three bytes.
           final int value = distance - MIN_DISTANCE;
           final int width = (value < 1024) ? 1 : ((value < 262144) ? 2 : 3);
           final int encodedDistance = value >>> 2;
@@ -1418,11 +1718,23 @@ public final class LZCodec implements ByteTransform {
           encoded += writeLength(dst, dstIdx0 + encoded, lenExtra - 15);
 
         anchor = pos + length;
-        this.hashes[hash(src, srcIdx0 + pos + 2)] = pos + 2;
-        this.hashes[hash(src, srcIdx0 + pos + 4)] = pos + 4;
-        this.hashes[hash(src, srcIdx0 + anchor - 4)] = anchor - 4;
-        this.hashes[hash(src, srcIdx0 + anchor - 3)] = anchor - 3;
-        this.hashes[hash(src, srcIdx0 + anchor - 1)] = anchor - 1;
+        final long startWord = Memory.LittleEndian.readLong64(src, srcIdx0 + pos + 2);
+        this.hashes[hash(startWord, hashShift)] = pos + 2;
+        this.hashes[hash(startWord >>> 8, hashShift)] = pos + 3;
+        this.hashes[hash(startWord >>> 16, hashShift)] = pos + 4;
+
+        if (length > 10) {
+          final int step = 6 + (length >> 5);
+
+          for (int p = pos + 6; p < anchor - 4; p += step)
+            this.hashes[hash(src, srcIdx0 + p, hashShift)] = p;
+        }
+
+        final long tailWord = Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 4);
+        this.hashes[hash(tailWord, hashShift)] = anchor - 4;
+        this.hashes[hash(tailWord >>> 8, hashShift)] = anchor - 3;
+        this.hashes[hash(tailWord >>> 16, hashShift)] = anchor - 2;
+        this.hashes[hash(src, srcIdx0 + anchor - 1, hashShift)] = anchor - 1;
         pos = anchor;
         repeat = distance;
         misses = 0;
@@ -1431,12 +1743,12 @@ public final class LZCodec implements ByteTransform {
       final int literals = count - anchor;
 
       if (literals < 48) {
-        dst[dstIdx0 + encoded++] = (byte) (literals + 15);
+        dst[dstIdx0 + encoded++] = (byte) (literals - 1);
       } else {
         if (literals >= (1 << 24))
           return false;
 
-        dst[dstIdx0 + encoded++] = (byte) 0x3F;
+        dst[dstIdx0 + encoded++] = (byte) 0x2F;
         encoded += writeLength(dst, dstIdx0 + encoded, literals - 48);
       }
 
@@ -1493,7 +1805,9 @@ public final class LZCodec implements ByteTransform {
       while (ip < end) {
         final int token = src[ip++] & 0xFF;
 
-        if ((token < 16) || (token >= 64)) {
+        // 00..2E: literal length minus one; 2F: extended literals.
+        // 0011MMMM: repeat distance; FFDDMMMM: explicit distance (FF = 1..3).
+        if (token >= 0x30) {
           int distance = repeat;
           final int width = token >>> 6;
 
@@ -1537,9 +1851,9 @@ public final class LZCodec implements ByteTransform {
           op += length;
           repeat = distance;
         } else {
-          int literals = token - 15;
+          int literals = token + 1;
 
-          if (token == 0x3F) {
+          if (token == 0x2F) {
             cursor.index = ip;
             final int extra = readLength(cursor, end);
 
@@ -1572,12 +1886,12 @@ public final class LZCodec implements ByteTransform {
       return false;
     }
 
-    private static int hash(long value) {
-      return (int) (((value << 16) * 0x1E35A7BDL) >>> (64 - HASH_LOG));
+    private static int hash(long value, int shift) {
+      return (int) (((value << 16) * 0xCF1BBCDCB7A56463L) >>> shift);
     }
 
-    private static int hash(byte[] src, int idx) {
-      return hash(Memory.LittleEndian.readLong64(src, idx));
+    private static int hash(byte[] src, int idx, int shift) {
+      return hash(Memory.LittleEndian.readLong64(src, idx), shift);
     }
 
     private static boolean equals6(long value, byte[] src, int idx) {
@@ -1684,7 +1998,7 @@ public final class LZCodec implements ByteTransform {
     private static final int MATCH_FLAG = 0xFC;
 
     private int[] hashes;
-    private final boolean isBsVersion3;
+    private final int bsVersion;
 
     /**
      * <p>
@@ -1692,8 +2006,7 @@ public final class LZCodec implements ByteTransform {
      * </p>
      */
     public LZPCodec() {
-      this.hashes = new int[0];
-      this.isBsVersion3 = false;
+      this(null);
     }
 
     public LZPCodec(Map<String, Object> ctx)
@@ -1706,12 +2019,7 @@ public final class LZCodec implements ByteTransform {
      */
     {
       this.hashes = new int[0];
-      int bsVersion = 6;
-
-      if (ctx != null)
-        bsVersion = (Integer) ctx.getOrDefault("bsVersion", 6);
-
-      this.isBsVersion3 = bsVersion < 4;
+      this.bsVersion = (ctx == null) ? 8 : (Integer) ctx.getOrDefault("bsVersion", 8);
     }
 
     @Override
@@ -1726,16 +2034,16 @@ public final class LZCodec implements ByteTransform {
      */
     public boolean forward(SliceByteArray input, SliceByteArray output) {
       if (input.length == 0)
-      return true;
+        return true;
 
-    if ((input.index < 0) || (output.index < 0) || (input.length < 0)
-        || ((long) input.index + input.length > input.array.length)
-        || (output.index > output.array.length))
-      return false;
+      if ((input.index < 0) || (output.index < 0) || (input.length < 0)
+          || ((long) input.index + input.length > input.array.length)
+          || (output.index > Math.min(output.length, output.array.length)))
+        return false;
 
       final int count = input.length;
 
-      if (output.length - output.index < this.getMaxEncodedLength(count))
+      if (Math.min(output.length, output.array.length) - output.index < this.getMaxEncodedLength(count))
         return false;
 
       // If too small, skip
@@ -1758,14 +2066,14 @@ public final class LZCodec implements ByteTransform {
       int srcIdx = srcIdx0;
       int dstIdx = dstIdx0;
 
-      dst[dstIdx] = src[srcIdx];
-      dst[dstIdx + 1] = src[srcIdx + 1];
-      dst[dstIdx + 2] = src[srcIdx + 2];
-      dst[dstIdx + 3] = src[srcIdx + 3];
+      final int minMatch = MIN_MATCH64;
+
+      dst[dstIdx++] = (byte) ((minMatch - 2) & 0x7F);
+
+      System.arraycopy(src, srcIdx, dst, dstIdx, 4);
       int ctx = Memory.LittleEndian.readInt32(src, srcIdx);
       srcIdx += 4;
       dstIdx += 4;
-      final int minMatch = MIN_MATCH64;
 
       while ((srcIdx < srcEnd - minMatch) && (dstIdx < dstEnd)) {
         final int h = (HASH_SEED * ctx) >>> HASH_SHIFT;
@@ -1773,10 +2081,15 @@ public final class LZCodec implements ByteTransform {
         this.hashes[h] = srcIdx;
         int bestLen = 0;
 
-        // Find a match
+        // Check the last word of the minimum match before the remaining bytes.
+        final int prefix = minMatch - 8;
+
         if ((ref != 0)
-            && (LZCodec.differentInts(src, ref + minMatch - 4, srcIdx + minMatch - 4) == false)) {
-          bestLen = findMatch(src, srcIdx, ref, srcEnd - srcIdx);
+            && (Memory.LittleEndian.readLong64(src, ref + prefix)
+                == Memory.LittleEndian.readLong64(src, srcIdx + prefix))
+            && Arrays.equals(src, srcIdx, srcIdx + prefix, src, ref, ref + prefix)) {
+          bestLen = minMatch
+              + findMatch(src, srcIdx + minMatch, ref + minMatch, srcEnd - srcIdx - minMatch);
         }
 
         // No good match ?
@@ -1801,15 +2114,14 @@ public final class LZCodec implements ByteTransform {
         bestLen -= minMatch;
 
         // Emit match length
-        while ((bestLen >= 254) && (dstIdx < dstEnd)) {
-          bestLen -= 254;
-          dst[dstIdx++] = (byte) 0xFE;
-        }
+        final int extensions = bestLen / 254;
 
-        if (dstIdx >= dstEnd)
+        if (extensions >= dstEnd - dstIdx)
           return false;
 
-        dst[dstIdx++] = (byte) bestLen;
+        Arrays.fill(dst, dstIdx, dstIdx + extensions, (byte) 0xFE);
+        dstIdx += extensions;
+        dst[dstIdx++] = (byte) (bestLen % 254);
       }
 
       while ((srcIdx < srcEnd) && (dstIdx < dstEnd)) {
@@ -1845,24 +2157,27 @@ public final class LZCodec implements ByteTransform {
      */
     public boolean inverse(SliceByteArray input, SliceByteArray output) {
       if (input.length == 0)
-      return true;
+        return true;
 
-    if ((input.index < 0) || (output.index < 0) || (input.length < 0)
-        || ((long) input.index + input.length > input.array.length)
-        || (output.index > output.array.length))
-      return false;
+      if ((input.index < 0) || (output.index < 0) || (input.length < 0)
+          || ((long) input.index + input.length > input.array.length)
+          || (output.index > Math.min(output.length, output.array.length)))
+        return false;
 
       final int count = input.length;
       final byte[] src = input.array;
       final byte[] dst = output.array;
       final int srcEnd = input.index + count;
-      final int dstEnd = output.length;
+      final int dstEnd = Math.min(output.length, dst.length);
+      final int headerSize = (this.bsVersion >= 8) ? 1 : 0;
       int srcIdx = input.index;
       int dstIdx = output.index;
-      final int minMatch = (this.isBsVersion3 == true) ? MIN_MATCH96 : MIN_MATCH64;
 
-      if (output.length - output.index < count)
+      if ((count < headerSize + 4) || (dstEnd - dstIdx < count))
         return false;
+
+      final int minMatch = (headerSize != 0) ? (src[srcIdx++] & 0x7F) + 2
+          : (this.bsVersion < 4) ? MIN_MATCH96 : MIN_MATCH64;
 
       if (this.hashes.length == 0) {
         this.hashes = new int[1 << HASH_LOG];
@@ -1871,18 +2186,49 @@ public final class LZCodec implements ByteTransform {
           this.hashes[i] = 0;
       }
 
-      dst[dstIdx] = src[srcIdx];
-      dst[dstIdx + 1] = src[srcIdx + 1];
-      dst[dstIdx + 2] = src[srcIdx + 2];
-      dst[dstIdx + 3] = src[srcIdx + 3];
+      System.arraycopy(src, srcIdx, dst, dstIdx, 4);
       int ctx = Memory.LittleEndian.readInt32(dst, dstIdx);
       srcIdx += 4;
       dstIdx += 4;
 
+      final int[] hTable = this.hashes;
+
       while (srcIdx < srcEnd) {
+        // Fast path: process 8 ordinary literals at a time when no byte is MATCH_FLAG.
+        while ((srcIdx + 8 <= srcEnd) && (dstIdx + 8 <= dstEnd)) {
+          final long w = Memory.LittleEndian.readLong64(src, srcIdx);
+          final long x = w ^ 0xFCFCFCFCFCFCFCFCL;
+
+          if (((x - 0x0101010101010101L) & ~x & 0x8080808080808080L) != 0)
+            break;
+
+          Memory.LittleEndian.writeLong64(dst, dstIdx, w);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx;
+          ctx = (ctx << 8) | (int) (w & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 1;
+          ctx = (ctx << 8) | (int) ((w >>> 8) & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 2;
+          ctx = (ctx << 8) | (int) ((w >>> 16) & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 3;
+          ctx = (ctx << 8) | (int) ((w >>> 24) & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 4;
+          ctx = (ctx << 8) | (int) ((w >>> 32) & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 5;
+          ctx = (ctx << 8) | (int) ((w >>> 40) & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 6;
+          ctx = (ctx << 8) | (int) ((w >>> 48) & 0xFFL);
+          hTable[(HASH_SEED * ctx) >>> HASH_SHIFT] = dstIdx + 7;
+          ctx = (ctx << 8) | (int) (w >>> 56);
+          srcIdx += 8;
+          dstIdx += 8;
+        }
+
+        if (srcIdx >= srcEnd)
+          break;
+
         final int h = (HASH_SEED * ctx) >>> HASH_SHIFT;
-        final int ref = this.hashes[h];
-        this.hashes[h] = dstIdx;
+        final int ref = hTable[h];
+        hTable[h] = dstIdx;
 
         if ((ref == 0) || (src[srcIdx] != (byte) MATCH_FLAG)) {
           if (dstIdx >= dstEnd)
@@ -1911,31 +2257,35 @@ public final class LZCodec implements ByteTransform {
           continue;
         }
 
-        int mLen = minMatch;
+        long mLen = minMatch;
 
         if (src[srcIdx] == (byte) 0xFE) {
           while ((srcIdx < srcEnd) && (src[srcIdx] == (byte) 0xFE)) {
-             srcIdx++;
-             mLen += 254;
+            srcIdx++;
+            mLen += 254;
           }
- 
+
           if (srcIdx >= srcEnd)
             return false;
         }
 
         mLen += (src[srcIdx++] & 0xFF);
 
-        if (dstIdx + mLen > dstEnd)
+        if (mLen > dstEnd - dstIdx)
           return false;
 
-        if (ref + mLen < dstIdx) {
-          System.arraycopy(dst, ref, dst, dstIdx, mLen);
+        final int matchLen = (int) mLen;
+
+        if (matchLen <= dstIdx - ref) {
+          System.arraycopy(dst, ref, dst, dstIdx, matchLen);
+        } else if (dstIdx - ref == 1) {
+          Arrays.fill(dst, dstIdx, dstIdx + matchLen, dst[ref]);
         } else {
-          for (int i = 0; i < mLen; i++)
+          for (int i = 0; i < matchLen; i++)
             dst[dstIdx + i] = dst[ref + i];
         }
 
-        dstIdx += mLen;
+        dstIdx += matchLen;
         ctx = Memory.LittleEndian.readInt32(dst, dstIdx - 4);
       }
 
