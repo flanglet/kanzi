@@ -37,7 +37,7 @@ import io.github.flanglet.kanzi.SliceByteArray;
  * </ul>
  */
 public class BWTBlockCodec implements ByteTransform {
-  private static final int BWT_MAX_HEADER_SIZE = 1 + 8 * 4;
+  private static final int BWT_MAX_HEADER_SIZE = 1 + 16 * 4;
 
   private final BWT bwt;
   private final int bsVersion;
@@ -148,19 +148,22 @@ public class BWTBlockCodec implements ByteTransform {
       return false;
 
     final int blockSize = input.length;
+    final int chunks;
 
     if (this.bsVersion > 5) {
       // Number of chunks and primary index size in bitstream since bsVersion 6
       byte mode = input.array[input.index++];
       final int logNbChunks = (mode >> 2) & 0x07;
       final int pIndexSize = (mode & 0x03) + 1;
-      final int chunks = 1 << logNbChunks;
+      chunks = 1 << logNbChunks;
       final int headerSize = 1 + chunks * pIndexSize;
 
       if (blockSize < headerSize)
         return false;
 
-      if (chunks != BWT.getBWTChunks(blockSize - headerSize))
+      final int expected = BWT.getBWTChunks(blockSize - headerSize);
+
+      if (chunks != expected && !(expected == 16 && chunks == 8))
         return false;
 
       // Read header
@@ -183,7 +186,8 @@ public class BWTBlockCodec implements ByteTransform {
 
       input.length = blockSize - headerSize;
     } else {
-      final int chunks = BWT.getBWTChunks(blockSize);
+      // Legacy headers omit the count and use at most eight indexes.
+      chunks = Math.min(BWT.getBWTChunks(blockSize), 8);
 
       for (int i = 0; i < chunks; i++) {
         // Read block header (mode + primary index). See top of file for format
@@ -212,7 +216,7 @@ public class BWTBlockCodec implements ByteTransform {
     }
 
     // Apply inverse transform
-    return this.bwt.inverse(input, output);
+    return this.bwt.inverse(input, output, chunks);
   }
 
   /**

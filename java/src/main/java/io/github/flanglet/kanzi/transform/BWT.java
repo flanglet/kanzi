@@ -60,7 +60,7 @@ public class BWT implements ByteTransform {
   private static final int NB_FASTBITS = 17;
   private static final int MASK_FASTBITS = (1 << NB_FASTBITS) - 1;
   private static final int BLOCK_SIZE_THRESHOLD1 = 256;
-  private static final int BLOCK_SIZE_THRESHOLD2 = 8 * 1024 * 1024;
+  private static final int BLOCK_SIZE_THRESHOLD2 = 2 * 1024 * 1024;
 
   private int[] buffer1;
   private short[] buffer2;
@@ -79,7 +79,7 @@ public class BWT implements ByteTransform {
     this.buffer2 = new short[0];
     this.buckets = new int[256];
     this.freqs = new int[256];
-    this.primaryIndexes = new int[8];
+    this.primaryIndexes = new int[16];
     this.pool = null;
     this.jobs = 1;
   }
@@ -107,7 +107,7 @@ public class BWT implements ByteTransform {
     this.buffer2 = new short[0];
     this.buckets = new int[256];
     this.freqs = new int[256];
-    this.primaryIndexes = new int[8];
+    this.primaryIndexes = new int[16];
     this.pool = (tasks == 1) ? null : threadPool;
     this.jobs = tasks;
   }
@@ -198,6 +198,10 @@ public class BWT implements ByteTransform {
    */
   @Override
   public boolean inverse(SliceByteArray src, SliceByteArray dst) {
+    return inverse(src, dst, getBWTChunks(src.length));
+  }
+
+  boolean inverse(SliceByteArray src, SliceByteArray dst, int chunks) {
     if (src.length == 0)
       return true;
 
@@ -227,9 +231,9 @@ public class BWT implements ByteTransform {
 
     // Find the fastest way to implement inverse based on block size
     if (count <= BLOCK_SIZE_THRESHOLD2)
-      return inverseMergeTPSI(src, dst, count);
+      return inverseMergeTPSI(src, dst, count, chunks);
 
-    return inverseBiPSIv2(src, dst, count);
+    return inverseBiPSIv2(src, dst, count, chunks);
   }
 
   /**
@@ -240,7 +244,7 @@ public class BWT implements ByteTransform {
    * @param count the number of bytes to process
    * @return true if the transform was successful, false otherwise
    */
-  private boolean inverseMergeTPSI(SliceByteArray src, SliceByteArray dst, int count) {
+  private boolean inverseMergeTPSI(SliceByteArray src, SliceByteArray dst, int count, int chunks) {
     // Lazy dynamic memory allocation
     if (this.buffer1.length < count)
       this.buffer1 = new int[Math.max(count, 64)];
@@ -283,7 +287,7 @@ public class BWT implements ByteTransform {
       b[val]++;
     }
 
-    if (getBWTChunks(count) != 8) {
+    if (chunks != 8) {
       for (int i = 0, t = pIdx - 1; i < count; i++) {
         final int ptr = data[t];
         output[dstIdx + i] = (byte) ptr;
@@ -379,14 +383,10 @@ public class BWT implements ByteTransform {
    * @param count the number of bytes to process
    * @return true if the transform was successful, false otherwise
    */
-  private boolean inverseBiPSIv2(SliceByteArray src, SliceByteArray dst, int count) {
+  private boolean inverseBiPSIv2(SliceByteArray src, SliceByteArray dst, int count, int chunks) {
     // Lazy dynamic memory allocations
-    if (this.buffer1.length < count + 1) {
+    if (this.buffer1.length < count + 1)
       this.buffer1 = new int[Math.max(count + 1, 64)];
-    } else {
-      for (int i = 0; i < this.buffer1.length; i++)
-        this.buffer1[i] = 0;
-    }
 
     if (this.buckets.length < 65536)
       this.buckets = new int[65536];
@@ -399,14 +399,13 @@ public class BWT implements ByteTransform {
     final byte[] output = dst.array;
     final int srcIdx = src.index;
     final int dstIdx = dst.index;
-    final int srcIdx2 = src.index - 1;
 
     int pIdx = this.getPrimaryIndex(0);
 
     if ((pIdx <= 0) || (pIdx > count))
       return false;
 
-    for (int i = 1; i < 8; i++) {
+    for (int i = 1; i < chunks; i++) {
       final int p = this.getPrimaryIndex(i);
 
       if ((p <= 0) || (p > count))
@@ -460,35 +459,54 @@ public class BWT implements ByteTransform {
     }
 
     final int[] data = this.buffer1;
+    // Every slot in [1..count] except the lastc sentinel is written below.
+    data[0] = 0;
+    data[b[lastc] - 1] = 0;
+
+    // Locate the unique symbol whose frequency range contains pIdx and
+    // pre-decrement freqs_[c] for all c > cP so input[srcIdx + p] needs no branch.
+    int cP = 255;
+
+    for (int c = 0; c < 256; c++) {
+      final int endC = (c < 255) ? freqs_[c + 1] : count + 1;
+
+      if ((freqs_[c] <= pIdx) && (pIdx < endC)) {
+        cP = c;
+        break;
+      }
+    }
+
+    for (int c = cP + 1; c < 256; c++)
+      freqs_[c]--;
+
+    int skipP = pIdx;
 
     for (int i = 0; i < pIdx; ++i) {
       final int c = input[srcIdx + i] & 0xFF;
-      final int p = freqs_[c];
-      freqs_[c]++;
-      if (p < pIdx) {
-        final int idx = (c << 8) | (input[srcIdx + p] & 0xFF);
-        data[b[idx]] = i;
-        b[idx]++;
-      } else if (p > pIdx) {
-        final int idx = (c << 8) | (input[srcIdx2 + p] & 0xFF);
-        data[b[idx]] = i;
-        b[idx]++;
+      final int p = freqs_[c]++;
+
+      if ((p == skipP) && (c == cP)) {
+        freqs_[c]--;
+        skipP = -1;
+        continue;
       }
+
+      final int idx = (c << 8) | (input[srcIdx + p] & 0xFF);
+      data[b[idx]++] = i;
     }
 
     for (int i = pIdx; i < count; i++) {
       final int c = input[srcIdx + i] & 0xFF;
-      final int p = freqs_[c];
-      freqs_[c]++;
-      if (p < pIdx) {
-        final int idx = (c << 8) | (input[srcIdx + p] & 0xFF);
-        data[b[idx]] = i + 1;
-        b[idx]++;
-      } else if (p > pIdx) {
-        final int idx = (c << 8) | (input[srcIdx2 + p] & 0xFF);
-        data[b[idx]] = i + 1;
-        b[idx]++;
+      final int p = freqs_[c]++;
+
+      if ((p == skipP) && (c == cP)) {
+        freqs_[c]--;
+        skipP = -1;
+        continue;
       }
+
+      final int idx = (c << 8) | (input[srcIdx + p] & 0xFF);
+      data[b[idx]++] = i + 1;
     }
 
     for (int c = 0; c < 256; c++) {
@@ -500,8 +518,6 @@ public class BWT implements ByteTransform {
         b[c256 | d] = tmp;
       }
     }
-
-    final int chunks = getBWTChunks(count);
 
     // Build inverse
     // Several chunks may be decoded concurrently (depending on the availability
@@ -557,7 +573,10 @@ public class BWT implements ByteTransform {
    * @return the number of BWT chunks
    */
   public static int getBWTChunks(int size) {
-    return (size < BLOCK_SIZE_THRESHOLD1) ? 1 : 8;
+    if (size < BLOCK_SIZE_THRESHOLD1)
+      return 1;
+
+    return (size <= BLOCK_SIZE_THRESHOLD2) ? 8 : 16;
   }
 
   /**
@@ -597,11 +616,16 @@ public class BWT implements ByteTransform {
       final int[] b = BWT.this.buckets;
       final short[] fastBits = BWT.this.buffer2;
       int start = this.dstIdx;
-      final int limit = this.dstIdx + this.total;
+      final int limit = this.dstIdx - this.firstChunk * this.ckSize + this.total;
       int shift = 0;
 
       while ((this.total >>> shift) > MASK_FASTBITS)
         shift++;
+
+      if (this.lastChunk - this.firstChunk == 16) {
+        decodeSixteenChunks(data, b, fastBits, shift);
+        return 0;
+      }
 
       int c = this.firstChunk;
 
@@ -903,6 +927,133 @@ public class BWT implements ByteTransform {
       }
 
       return 0;
+    }
+
+    // Advance all sixteen independent walks together for the common even-length prefix.
+    private void decodeSixteenChunks(int[] data, int[] buckets, short[] fastBits, int shift) {
+      final int lastLength = this.total - 15 * this.ckSize;
+      final int pairEnd = lastLength & ~1;
+      final int[] indexes = BWT.this.primaryIndexes;
+      int p0 = indexes[0];
+      int p1 = indexes[1];
+      int p2 = indexes[2];
+      int p3 = indexes[3];
+      int p4 = indexes[4];
+      int p5 = indexes[5];
+      int p6 = indexes[6];
+      int p7 = indexes[7];
+      int p8 = indexes[8];
+      int p9 = indexes[9];
+      int p10 = indexes[10];
+      int p11 = indexes[11];
+      int p12 = indexes[12];
+      int p13 = indexes[13];
+      int p14 = indexes[14];
+      int p15 = indexes[15];
+
+      for (int i = 0; i < pairEnd; i += 2) {
+        int s0 = fastBits[p0 >>> shift] & 0xFFFF;
+        int s1 = fastBits[p1 >>> shift] & 0xFFFF;
+        int s2 = fastBits[p2 >>> shift] & 0xFFFF;
+        int s3 = fastBits[p3 >>> shift] & 0xFFFF;
+        int s4 = fastBits[p4 >>> shift] & 0xFFFF;
+        int s5 = fastBits[p5 >>> shift] & 0xFFFF;
+        int s6 = fastBits[p6 >>> shift] & 0xFFFF;
+        int s7 = fastBits[p7 >>> shift] & 0xFFFF;
+        int s8 = fastBits[p8 >>> shift] & 0xFFFF;
+        int s9 = fastBits[p9 >>> shift] & 0xFFFF;
+        int s10 = fastBits[p10 >>> shift] & 0xFFFF;
+        int s11 = fastBits[p11 >>> shift] & 0xFFFF;
+        int s12 = fastBits[p12 >>> shift] & 0xFFFF;
+        int s13 = fastBits[p13 >>> shift] & 0xFFFF;
+        int s14 = fastBits[p14 >>> shift] & 0xFFFF;
+        int s15 = fastBits[p15 >>> shift] & 0xFFFF;
+        while (buckets[s0] <= p0) s0++;
+        while (buckets[s1] <= p1) s1++;
+        while (buckets[s2] <= p2) s2++;
+        while (buckets[s3] <= p3) s3++;
+        while (buckets[s4] <= p4) s4++;
+        while (buckets[s5] <= p5) s5++;
+        while (buckets[s6] <= p6) s6++;
+        while (buckets[s7] <= p7) s7++;
+        while (buckets[s8] <= p8) s8++;
+        while (buckets[s9] <= p9) s9++;
+        while (buckets[s10] <= p10) s10++;
+        while (buckets[s11] <= p11) s11++;
+        while (buckets[s12] <= p12) s12++;
+        while (buckets[s13] <= p13) s13++;
+        while (buckets[s14] <= p14) s14++;
+        while (buckets[s15] <= p15) s15++;
+
+        final int offset = this.dstIdx + i;
+        this.output[offset] = (byte) (s0 >>> 8);
+        this.output[offset + 1] = (byte) s0;
+        this.output[offset + 1 * this.ckSize] = (byte) (s1 >>> 8);
+        this.output[offset + 1 * this.ckSize + 1] = (byte) s1;
+        this.output[offset + 2 * this.ckSize] = (byte) (s2 >>> 8);
+        this.output[offset + 2 * this.ckSize + 1] = (byte) s2;
+        this.output[offset + 3 * this.ckSize] = (byte) (s3 >>> 8);
+        this.output[offset + 3 * this.ckSize + 1] = (byte) s3;
+        this.output[offset + 4 * this.ckSize] = (byte) (s4 >>> 8);
+        this.output[offset + 4 * this.ckSize + 1] = (byte) s4;
+        this.output[offset + 5 * this.ckSize] = (byte) (s5 >>> 8);
+        this.output[offset + 5 * this.ckSize + 1] = (byte) s5;
+        this.output[offset + 6 * this.ckSize] = (byte) (s6 >>> 8);
+        this.output[offset + 6 * this.ckSize + 1] = (byte) s6;
+        this.output[offset + 7 * this.ckSize] = (byte) (s7 >>> 8);
+        this.output[offset + 7 * this.ckSize + 1] = (byte) s7;
+        this.output[offset + 8 * this.ckSize] = (byte) (s8 >>> 8);
+        this.output[offset + 8 * this.ckSize + 1] = (byte) s8;
+        this.output[offset + 9 * this.ckSize] = (byte) (s9 >>> 8);
+        this.output[offset + 9 * this.ckSize + 1] = (byte) s9;
+        this.output[offset + 10 * this.ckSize] = (byte) (s10 >>> 8);
+        this.output[offset + 10 * this.ckSize + 1] = (byte) s10;
+        this.output[offset + 11 * this.ckSize] = (byte) (s11 >>> 8);
+        this.output[offset + 11 * this.ckSize + 1] = (byte) s11;
+        this.output[offset + 12 * this.ckSize] = (byte) (s12 >>> 8);
+        this.output[offset + 12 * this.ckSize + 1] = (byte) s12;
+        this.output[offset + 13 * this.ckSize] = (byte) (s13 >>> 8);
+        this.output[offset + 13 * this.ckSize + 1] = (byte) s13;
+        this.output[offset + 14 * this.ckSize] = (byte) (s14 >>> 8);
+        this.output[offset + 14 * this.ckSize + 1] = (byte) s14;
+        this.output[offset + 15 * this.ckSize] = (byte) (s15 >>> 8);
+        this.output[offset + 15 * this.ckSize + 1] = (byte) s15;
+        p0 = data[p0];
+        p1 = data[p1];
+        p2 = data[p2];
+        p3 = data[p3];
+        p4 = data[p4];
+        p5 = data[p5];
+        p6 = data[p6];
+        p7 = data[p7];
+        p8 = data[p8];
+        p9 = data[p9];
+        p10 = data[p10];
+        p11 = data[p11];
+        p12 = data[p12];
+        p13 = data[p13];
+        p14 = data[p14];
+        p15 = data[p15];
+      }
+
+      if (pairEnd == this.ckSize)
+        return;
+
+      final int[] positions = {p0, p1, p2, p3, p4, p5, p6, p7,
+          p8, p9, p10, p11, p12, p13, p14, p15};
+      for (int chunk = 0; chunk < positions.length; chunk++) {
+        final int offset = this.dstIdx + chunk * this.ckSize;
+        final int length = chunk == 15 ? lastLength : this.ckSize;
+        int position = positions[chunk];
+        for (int i = pairEnd; i < length; i += 2) {
+          int symbol = fastBits[position >>> shift] & 0xFFFF;
+          while (buckets[symbol] <= position) symbol++;
+          this.output[offset + i] = (byte) (symbol >>> 8);
+          if (i + 1 < length)
+            this.output[offset + i + 1] = (byte) symbol;
+          position = data[position];
+        }
+      }
     }
   }
 
