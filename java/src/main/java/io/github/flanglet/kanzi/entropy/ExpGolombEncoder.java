@@ -29,9 +29,9 @@ import io.github.flanglet.kanzi.OutputBitStream;
  * cache for faster encoding of common values.
  */
 public final class ExpGolombEncoder implements EntropyEncoder {
-  private static final int[][] CACHE_VALUES = new int[][] {
+  private static final short[][] CACHE_VALUES = new short[][] {
       // Unsigned
-      new int[] {513, 1538, 1539, 2564, 2565, 2566, 2567, 3592, 3593, 3594, 3595, 3596, 3597, 3598,
+      new short[] {513, 1538, 1539, 2564, 2565, 2566, 2567, 3592, 3593, 3594, 3595, 3596, 3597, 3598,
           3599, 4624, 4625, 4626, 4627, 4628, 4629, 4630, 4631, 4632, 4633, 4634, 4635, 4636, 4637,
           4638, 4639, 5664, 5665, 5666, 5667, 5668, 5669, 5670, 5671, 5672, 5673, 5674, 5675, 5676,
           5677, 5678, 5679, 5680, 5681, 5682, 5683, 5684, 5685, 5686, 5687, 5688, 5689, 5690, 5691,
@@ -49,7 +49,7 @@ public final class ExpGolombEncoder implements EntropyEncoder {
           7912, 7913, 7914, 7915, 7916, 7917, 7918, 7919, 7920, 7921, 7922, 7923, 7924, 7925, 7926, 7927,
           7928, 7929, 7930, 7931, 7932, 7933, 7934, 7935, 8960},
       // Signed
-      new int[] {513, 2052, 2054, 3080, 3082, 3084, 3086, 4112, 4114, 4116, 4118, 4120, 4122, 4124,
+      new short[] {513, 2052, 2054, 3080, 3082, 3084, 3086, 4112, 4114, 4116, 4118, 4120, 4122, 4124,
           4126, 5152, 5154, 5156, 5158, 5160, 5162, 5164, 5166, 5168, 5170, 5172, 5174, 5176, 5178,
           5180, 5182, 6208, 6210, 6212, 6214, 6216, 6218, 6220, 6222, 6224, 6226, 6228, 6230, 6232,
           6234, 6236, 6238, 6240, 6242, 6244, 6246, 6248, 6250, 6252, 6254, 6256, 6258, 6260, 6262,
@@ -68,7 +68,7 @@ public final class ExpGolombEncoder implements EntropyEncoder {
           5157, 5155, 5153, 4127, 4125, 4123, 4121, 4119, 4117, 4115, 4113, 3087, 3085, 3083, 3081,
           2055, 2053}};
 
-  private final int[] cache;
+  private final short[] cache;
   private final int signed;
   private final OutputBitStream bitstream;
 
@@ -112,20 +112,44 @@ public final class ExpGolombEncoder implements EntropyEncoder {
       return -1;
 
     final int end = blkptr + count;
+    final short[] c = this.cache;
+    final byte[] outBuf = new byte[4096];
+    int outIdx = 0;
+    long bitBuf = 0;
+    int bitCount = 0;
 
-    for (int i = blkptr; i < end; i++)
-      this.encodeByte(block[i]);
+    for (int i = blkptr; i < end; i++) {
+      final int emit = c[block[i] & 0xFF];
+      final int bits = emit >>> 9;
+      bitBuf = (bitBuf << bits) | (emit & 0x1FF);
+      bitCount += bits;
+
+      if (bitCount >= 32) {
+        bitCount -= 32;
+        final int w = (int) (bitBuf >>> bitCount);
+        outBuf[outIdx] = (byte) (w >>> 24);
+        outBuf[outIdx + 1] = (byte) (w >>> 16);
+        outBuf[outIdx + 2] = (byte) (w >>> 8);
+        outBuf[outIdx + 3] = (byte) w;
+        outIdx += 4;
+
+        if (outIdx == outBuf.length) {
+          this.bitstream.writeBits(outBuf, 0, outBuf.length * 8);
+          outIdx = 0;
+        }
+      }
+    }
+
+    if (outIdx > 0)
+      this.bitstream.writeBits(outBuf, 0, outIdx * 8);
+
+    if (bitCount > 0)
+      this.bitstream.writeBits(bitBuf & ((1L << bitCount) - 1), bitCount);
 
     return count;
   }
 
   public void encodeByte(byte val) {
-    if (val == 0) {
-      // shortcut when input is 0
-      this.bitstream.writeBit(1);
-      return;
-    }
-
     final int emit = this.cache[val & 0xFF];
     this.bitstream.writeBits(emit & 0x1FF, emit >>> 9);
   }

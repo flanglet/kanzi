@@ -84,8 +84,127 @@ public final class ExpGolombDecoder implements EntropyDecoder {
       return -1;
 
     final int end = blkptr + count;
+    long bitBuf = 0;
+    int avail = 0;
+    int i = blkptr;
 
-    for (int i = blkptr; i < end; i++)
+    if (this.signed == true) {
+      while (i < end) {
+        if (avail < 16) {
+          if (end - i < avail + 32)
+            break;
+
+          bitBuf |= this.bitstream.readBits(32) << (32 - avail);
+          avail += 32;
+        }
+
+        if (bitBuf < 0) {
+          block[i++] = 0;
+          bitBuf <<= 1;
+          avail--;
+        } else {
+          if ((bitBuf >>> 56) == 0)
+            break;
+
+          final int lz = Long.numberOfLeadingZeros(bitBuf);
+          final int total = 2 * lz + 2;
+          final int res = (int) (bitBuf >>> (64 - total)) & ((1 << (lz + 1)) - 1);
+          final int value = (res >>> 1) + ((1 << lz) - 1);
+          final int sgn = res & 1;
+          block[i++] = (byte) ((value ^ -sgn) + sgn);
+          bitBuf <<= total;
+          avail -= total;
+        }
+      }
+    } else {
+      while (i < end) {
+        if (avail < 17) {
+          if (end - i < avail + 32)
+            break;
+
+          bitBuf |= this.bitstream.readBits(32) << (32 - avail);
+          avail += 32;
+        }
+
+        if (bitBuf < 0) {
+          block[i++] = 0;
+          bitBuf <<= 1;
+          avail--;
+        } else {
+          if ((bitBuf >>> 55) == 0)
+            break;
+
+          final int lz = Long.numberOfLeadingZeros(bitBuf);
+          final int total = 2 * lz + 1;
+          final int suffix = (int) (bitBuf >>> (64 - total)) & ((1 << lz) - 1);
+          block[i++] = (byte) (((1 << lz) - 1) + suffix);
+          bitBuf <<= total;
+          avail -= total;
+        }
+      }
+    }
+
+    // Drain any buffered bits before falling back to decodeByte()
+    final int maxLog2 = this.signed ? 7 : 8;
+    final int sgnBit = this.signed ? 1 : 0;
+
+    while ((i < end) && (avail > 0)) {
+      final int bit = (int) (bitBuf >>> 63);
+      bitBuf <<= 1;
+      avail--;
+
+      if (bit != 0) {
+        block[i++] = 0;
+        continue;
+      }
+
+      int log2 = 1;
+
+      while (true) {
+        final int b;
+
+        if (avail > 0) {
+          b = (int) (bitBuf >>> 63);
+          bitBuf <<= 1;
+          avail--;
+        } else {
+          b = this.bitstream.readBit();
+        }
+
+        if (b != 0)
+          break;
+
+        log2++;
+      }
+
+      log2 = Math.min(log2, maxLog2);
+      final int base = (1 << log2) - 1;
+      final int n = log2 + sgnBit;
+      final int res;
+
+      if (avail >= n) {
+        res = (int) (bitBuf >>> (64 - n));
+        bitBuf <<= n;
+        avail -= n;
+      } else if (avail > 0) {
+        final int rem = n - avail;
+        res = ((int) (bitBuf >>> (64 - avail)) << rem) | (int) this.bitstream.readBits(rem);
+        bitBuf = 0;
+        avail = 0;
+      } else {
+        res = (int) this.bitstream.readBits(n);
+      }
+
+      if (this.signed == true) {
+        final int value = (res >>> 1) + base;
+        final int sgn = res & 1;
+        block[i++] = (byte) ((value ^ -sgn) + sgn);
+      } else {
+        block[i++] = (byte) (base + res);
+      }
+    }
+
+    for (; i < end; i++)
       block[i] = this.decodeByte();
 
     return count;
