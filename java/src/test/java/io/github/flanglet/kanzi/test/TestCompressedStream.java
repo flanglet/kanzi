@@ -485,6 +485,46 @@ public class TestCompressedStream {
     is.close();
   }
 
+  @Test
+  void testMultiBlockWithOutputSize() throws IOException {
+    final int blockSize = 16384;
+    final int totalSize = blockSize * 3 + 123;
+    byte[] src = new byte[totalSize];
+
+    for (int i = 0; i < totalSize; i++)
+      src[i] = (byte) ((i * 13) & 0xFF);
+
+    for (int jobs : new int[] {1, 4}) {
+      ByteArrayOutputStream baos = new ByteArrayOutputStream(totalSize);
+      HashMap<String, Object> ctx1 = new HashMap<>();
+      ctx1.put("transform", "LZF");
+      ctx1.put("entropy", "NONE");
+      ctx1.put("blockSize", blockSize);
+      ctx1.put("checksum", 32);
+      ctx1.put("outputSize", (long) totalSize);
+      ctx1.put("pool", pool);
+      ctx1.put("jobs", jobs);
+      CompressedOutputStream cos = new CompressedOutputStream(baos, ctx1);
+      cos.write(src);
+      cos.close();
+
+      HashMap<String, Object> ctx2 = new HashMap<>();
+      ctx2.put("pool", pool);
+      ctx2.put("jobs", jobs);
+      CompressedInputStream cis =
+          new CompressedInputStream(new ByteArrayInputStream(baos.toByteArray()), ctx2);
+      ByteArrayOutputStream dec = new ByteArrayOutputStream(totalSize);
+      byte[] buf = new byte[4096];
+      int n;
+
+      while ((n = cis.read(buf, 0, buf.length)) != -1)
+        dec.write(buf, 0, n);
+
+      cis.close();
+      Assertions.assertArrayEquals(src, dec.toByteArray());
+    }
+  }
+
   private static int computeBlockHeaderChecksum(int mode, int skipFlags, int length,
       long encodedBlockLength) {
     final int hash = 0x1E35A7BD;
