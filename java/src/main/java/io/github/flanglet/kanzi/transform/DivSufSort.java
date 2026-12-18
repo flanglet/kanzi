@@ -30,8 +30,9 @@ import java.util.Arrays;
 
 public final class DivSufSort {
   private static final int SS_INSERTIONSORT_THRESHOLD = 16;
+  private static final int SS_RADIXSORT_THRESHOLD = 24;
   private static final int SS_BLOCKSIZE = 8192;
-  private static final int SS_MISORT_STACKSIZE = 16;
+  private static final int SS_MISORT_STACKSIZE = 4096;
   private static final int SS_SMERGE_STACKSIZE = 32;
   private static final int TR_STACKSIZE = 64;
   private static final int TR_INSERTIONSORT_THRESHOLD = 16;
@@ -66,6 +67,10 @@ public final class DivSufSort {
   private short[] buffer;
   private final int[] bucketA;
   private final int[] bucketB;
+  private final int[] ssTmp;
+  private final byte[] ssKeys;
+  private final int[] ssCounts;
+  private final int[] ssPos;
   private final Stack ssStack;
   private final Stack trStack;
   private final Stack mergeStack;
@@ -77,6 +82,10 @@ public final class DivSufSort {
   public DivSufSort() {
     this.bucketA = new int[256];
     this.bucketB = new int[65536];
+    this.ssTmp = new int[SS_BLOCKSIZE];
+    this.ssKeys = new byte[SS_BLOCKSIZE];
+    this.ssCounts = new int[256];
+    this.ssPos = new int[256];
     this.sa = new int[0];
     this.buffer = new short[0];
     this.ssStack = new Stack(SS_MISORT_STACKSIZE);
@@ -1204,6 +1213,116 @@ public final class DivSufSort {
       }
 
       final int idx = depth;
+
+      // 1-pass MSD radix sort for partitions >= SS_RADIXSORT_THRESHOLD
+      if ((limit > 0) && (last - first >= SS_RADIXSORT_THRESHOLD) &&
+          (last - first <= SS_BLOCKSIZE) && (this.ssStack.size() + 256 < SS_MISORT_STACKSIZE)) {
+        final int n = last - first;
+        final int[] counts = this.ssCounts;
+        final int[] pos = this.ssPos;
+        final byte[] keys = this.ssKeys;
+        final int[] tmp = this.ssTmp;
+        final int[] saArr = this.sa;
+        final short[] buf = this.buffer;
+
+        for (int c = 0; c < 256; c++)
+          counts[c] = 0;
+
+        final int prevByte = buf[idx + saArr[pa + saArr[first]] - 1];
+        int minC = 255;
+        int maxC = 0;
+
+        for (int i = 0; i < n; i++) {
+          final int k = buf[idx + saArr[pa + saArr[first + i]]];
+          keys[i] = (byte) k;
+          counts[k]++;
+
+          if (k < minC)
+            minC = k;
+
+          if (k > maxC)
+            maxC = k;
+        }
+
+        if (minC == maxC) {
+          if (prevByte < minC) {
+            first = this.ssPartition(pa, first, last, depth);
+            limit = ssIlg(last - first);
+          } else {
+            limit++;
+          }
+
+          depth++;
+          continue;
+        }
+
+        int sum = 0;
+
+        for (int c = minC; c <= maxC; c++) {
+          pos[c] = sum;
+          sum += counts[c];
+        }
+
+        for (int i = 0; i < n; i++) {
+          final int k = keys[i] & 0xFF;
+          tmp[pos[k]++] = saArr[first + i];
+        }
+
+        System.arraycopy(tmp, 0, saArr, first, n);
+
+        int cur = first;
+        int maxStart = -1;
+        int maxEnd = -1;
+        int maxLen = 0;
+
+        for (int c = minC; c <= maxC; c++) {
+          final int cnt = counts[c];
+
+          if (cnt > 1) {
+            int bStart = cur;
+            final int bEnd = cur + cnt;
+
+            if (prevByte < c)
+              bStart = this.ssPartition(pa, bStart, bEnd, depth);
+
+            final int bLen = bEnd - bStart;
+
+            if (bLen > 1) {
+              if (bLen > maxLen) {
+                if (maxLen > 1)
+                  this.ssStack.push(maxStart, maxEnd, depth + 1, ssIlg(maxLen), 0);
+
+                maxStart = bStart;
+                maxEnd = bEnd;
+                maxLen = bLen;
+              } else {
+                this.ssStack.push(bStart, bEnd, depth + 1, ssIlg(bLen), 0);
+              }
+            }
+          }
+
+          cur += cnt;
+        }
+
+        if (maxLen > 1) {
+          first = maxStart;
+          last = maxEnd;
+          depth++;
+          limit = ssIlg(maxLen);
+        } else {
+          StackElement se = this.ssStack.pop();
+
+          if (se == null)
+            return;
+
+          first = se.a;
+          last = se.b;
+          depth = se.c;
+          limit = se.d;
+        }
+
+        continue;
+      }
 
       if (limit == 0)
         this.ssHeapSort(idx, pa, first, last - first);
