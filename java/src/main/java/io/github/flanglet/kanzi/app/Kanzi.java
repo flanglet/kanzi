@@ -57,7 +57,7 @@ public class Kanzi {
   // private static final int ARG_IDX_FROM = 11;
   // private static final int ARG_IDX_TO = 12;
 
-  private static final String KANZI_VERSION = "2.6.0";
+  private static final String KANZI_VERSION = "2.7.0-beta";
   private static final String APP_HEADER = "Kanzi " + KANZI_VERSION + " (c) Frederic Langlet";
   private static final String APP_SUB_HEADER = "Fast lossless data compressor.";
   private static final String APP_USAGE =
@@ -176,17 +176,17 @@ public class Kanzi {
     for (String arg : args) {
       arg = arg.trim();
 
-      if ((arg.startsWith("--output=")) || (arg.equals("-o"))) {
+      if (arg.equals("-o")) {
         ctx = ARG_IDX_OUTPUT;
         continue;
       }
 
-      if ((arg.startsWith("--input=")) || (arg.equals("-i"))) {
+      if (arg.equals("-i")) {
         ctx = ARG_IDX_INPUT;
         continue;
       }
 
-      if ((arg.startsWith("--verbose=")) || (arg.equals("-v"))) {
+      if (arg.equals("-v")) {
         ctx = ARG_IDX_VERBOSE;
         continue;
       }
@@ -194,7 +194,7 @@ public class Kanzi {
       // Extract verbosity, output and mode first
       if (arg.equals("--compress") || (arg.equals("-c"))) {
         if (mode != ' ') {
-          System.err.println("Only one mode can be provided (already got '" + mode + "'" );
+          System.err.println("Only one mode can be provided (already got '" + mode + "')");
           return io.github.flanglet.kanzi.Error.ERR_INVALID_PARAM;
         }
 
@@ -204,7 +204,7 @@ public class Kanzi {
 
       if (arg.equals("--decompress") || (arg.equals("-d"))) {
         if (mode != ' ') {
-          System.err.println("Only one mode can be provided (already got '" + mode + "'" );
+          System.err.println("Only one mode can be provided (already got '" + mode + "')");
           return io.github.flanglet.kanzi.Error.ERR_INVALID_PARAM;
         }
 
@@ -214,7 +214,7 @@ public class Kanzi {
 
       if (arg.equals("--info") || (arg.equals("-y"))) {
         if (mode != ' ') {
-          System.err.println("Only one mode can be provided (already got '" + mode + "'" );
+          System.err.println("Only one mode can be provided (already got '" + mode + "')");
           return io.github.flanglet.kanzi.Error.ERR_INVALID_PARAM;
         }
 
@@ -239,10 +239,12 @@ public class Kanzi {
             return io.github.flanglet.kanzi.Error.ERR_INVALID_PARAM;
           }
         }
-      } else if (ctx == ARG_IDX_OUTPUT) {
-        outputName = arg.trim();
-      } else if (ctx == ARG_IDX_INPUT) {
-        inputName = arg.trim();
+      } else if (arg.startsWith("--output=") || (ctx == ARG_IDX_OUTPUT)) {
+        if (outputName.isEmpty())
+          outputName = arg.startsWith("--output=") ? arg.substring(9).trim() : arg;
+      } else if (arg.startsWith("--input=") || (ctx == ARG_IDX_INPUT)) {
+        if (inputName.isEmpty())
+          inputName = arg.startsWith("--input=") ? arg.substring(8).trim() : arg;
       } else if (arg.equals("--help") || arg.equals("-h")) {
         showHelp = true;
       }
@@ -256,17 +258,14 @@ public class Kanzi {
     }
 
     // Overwrite verbosity if the output goes to stdout
-    if (outputName.length() == 0) {
-      if (inputName.length() == 0)
+    if (outputName.isEmpty()) {
+      if (inputName.isEmpty() || "STDIN".equalsIgnoreCase(inputName))
         verbose = 0;
-    }
-    else {
-        if (mode == 'y') {
-          System.err.println("Warning: ignoring option [" + outputName + "]. Only applicable in compression or decompression mode.");
-        }
-        else if ("STDOUT".equalsIgnoreCase(outputName)) {
-          verbose = 0;
-        }
+    } else if (mode == 'y') {
+      printWarning(outputName, " Only applicable in compression or decompression mode.", verbose);
+    } else if ("STDOUT".equalsIgnoreCase(outputName)
+        || ((File.separatorChar == '/') && "/dev/stdout".equals(outputName))) {
+      verbose = 0;
     }
 
     if (showHeader == true) {
@@ -411,7 +410,7 @@ public class Kanzi {
         if (!outputName.isEmpty()) {
           String msg = (ctx == ARG_IDX_OUTPUT) ? CMD_LINE_ARGS[ctx] : "--output";
           printWarning(msg, " (duplicate output name).", verbose);
-        } else {
+        } else if (mode != 'y') {
           outputName = name;
         }
 
@@ -568,14 +567,20 @@ public class Kanzi {
                 break;
             }
 
-            blockSize = scale * Integer.parseInt(name);
-            ctx = -1;
-            continue;
+            int size = Integer.parseInt(name);
+
+            if ((size <= 0) || (size > Integer.MAX_VALUE / scale))
+              throw new NumberFormatException();
+
+            blockSize = scale * size;
           } catch (NumberFormatException e) {
             System.err.println("Invalid block size provided on command line: " + arg);
             return io.github.flanglet.kanzi.Error.ERR_INVALID_PARAM;
           }
         }
+
+        ctx = -1;
+        continue;
       }
 
       if (arg.startsWith("--jobs=") || (ctx == ARG_IDX_JOBS)) {
@@ -815,27 +820,27 @@ public class Kanzi {
       printOut("   -l, --level=<compression>", true);
       printOut("        Set the compression level [0..9]", true);
       printOut("        Providing this option forces entropy and transform.", true);
-      printOut("        0=None&None (store)\n", true);
-      printOut("        1=LZX&NONE", true);
-      printOut("        2=DNA+LZ&HUFFMAN", true);
-      printOut("        3=TEXT+UTF+PACK+MM+LZX&HUFFMAN", true);
-      printOut("        4=TEXT+UTF+EXE+PACK+MM+ROLZ&NONE", true);
-      printOut("        5=TEXT+UTF+BWT+RANK+ZRLT&ANS0", true);
-      printOut("        6=TEXT+UTF+BWT+SRT+ZRLT&FPAQ", true);
-      printOut("        7=LZP+TEXT+UTF+BWT+LZP&CM", true);
-      printOut("        8=EXE+RLT+TEXT+UTF+DNA&TPAQ", true);
-      printOut("        9=EXE+RLT+TEXT+UTF+DNA&TPAQX\n", true);
+      printOut("        Defaults to level 3 if not provided.\n", true);
+      printOut("        0 = NONE&NONE (store)", true);
+      printOut("        1 = LZF&NONE", true);
+      printOut("        2 = DNA+LZ&HUFFMAN", true);
+      printOut("        3 = TEXT+UTF+PACK+MM+LZX&HUFFMAN", true);
+      printOut("        4 = TEXT+UTF+EXE+PACK+MM+ROLZ&NONE", true);
+      printOut("        5 = LZP+TEXT+UTF+BWT+FRZRLT&ANS0", true);
+      printOut("        6 = LZP+TEXT+UTF+BWT+SRT+ZRLT&FPAQ", true);
+      printOut("        7 = LZP+TEXT+UTF+BWT+LZP&CM", true);
+      printOut("        8 = EXE+RLT+TEXT+UTF+DNA&TPAQ", true);
+      printOut("        9 = EXE+RLT+TEXT+UTF+DNA&TPAQX\n", true);
       printOut("        Kanzi utilizes various algorithm combinations across different compression", true);
       printOut("        levels. While these levels are calibrated to improve compression monotonically", true);
       printOut("        this is not guaranteed. Certain data may respond better to specific algorithms", true);
       printOut("        meaning higher compression levels could occasionally yield lower compression ratios.\n", true);
       printOut("   -e, --entropy=<codec>", true);
-      printOut("        Entropy codec [None|Huffman|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]", true);
-      printOut("        (default is ANS0)\n", true);
+      printOut("        Entropy codec [None|Huffman0|Huffman1|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]\n", true);
       printOut("   -t, --transform=<codec>", true);
-      printOut("        Transform [None|BWT|BWTS|LZ|LZX|LZP|ROLZ|ROLZX|RLT|ZRLT]", true);
-      printOut("                  [MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK]", true);
-      printOut("        EG: BWT+RANK or BWTS+MTFT (default is BWT+RANK+ZRLT)\n", true);
+      printOut("        Transform [None|BWT|BWTS|LZ|LZX|LZF|LZP|LZPX|ROLZ|ROLZX|RLT|ZRLT]", true);
+      printOut("                  [FRZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK|DNA]", true);
+      printOut("        EG: BWT+RANK or BWTS+MTFT\n", true);
       printOut("   -x, -x32, -x64, --checksum=<size>", true);
       printOut("        Enable block checksum (32 or 64 bits).", true);
       printOut("        -x is equivalent to -x32\n", true);
@@ -903,22 +908,25 @@ public class Kanzi {
       printOut("      removes redundancy in the data.\n", true);
       printOut("  LZX: Lempel Ziv Extra. Same as above with a bigger hash table and more", true);
       printOut("       match searches.\n", true);
-      printOut("  LZP: Lempel Ziv Prediction can be described as an LZ implementation with only",
-          true);
+      printOut("  LZF: Lempel Ziv Fast. Greedy matching with one repeat distance, sparse", true);
+      printOut("       hash updates and a minimum reference distance of eight bytes.\n", true);
+      printOut("  LZP: Lempel Ziv Prediction can be described as an LZ implementation with only", true);
       printOut("       one possible match (no offset is emitted).\n", true);
-      printOut("  RLT: Run Length Transform is a simple transform that replaces runs of similar",
-          true);
+      printOut("  LZPX: Lempel Ziv Prediction Extra. An LZP implementation using absent bytes to", true);
+      printOut("        encode match lengths.\n", true);
+      printOut("  RLT: Run Length Transform is a simple transform that replaces runs of similar", true);
       printOut("       symbols with a compact representation.\n", true);
-      printOut("  ZRLT: Zero Run Length Transform. Similar to RLT but only processes runs of 0.",
-          true);
+      printOut("  ZRLT: Zero Run Length Transform. Similar to RLT but only processes runs of 0.", true);
       printOut("        Usually used post BWT.\n", true);
+      printOut("  FRZRLT: Fused Rank Zero Length Transform. Combines rank promotion and ZRLT", true);
+      printOut("          in a single pass. Usually used post BWT.\n", true);
       printOut("  MTFT: Move-To-Front Transform is a transform that reduces entropy by assigning",
           true);
       printOut(
           "        shorter symbols to recent data (like a LRU cache). Usually used post BWT.\n",
           true);
       printOut(
-          "  RANK: Rank Transform is a transform that that reduces entropy by assigning shorter",
+          "  RANK: Rank Transform is a transform that reduces entropy by assigning shorter",
           true);
       printOut("        symbols based on symbol frequency ranks. Usually used post BWT.\n", true);
       printOut("  EXE: a transform that reduces the entropy of executable files (X86 & ARM64)",
@@ -935,7 +943,7 @@ public class Kanzi {
           true);
       printOut("  ROLZX: Extended ROLZ with more match searches and a more compact encoding.\n",
           true);
-      printOut("  SRT: Sorted Rank Transform is a transform that that reduces entropy by assigning",
+      printOut("  SRT: Sorted Rank Transform is a transform that reduces entropy by assigning",
           true);
       printOut("       shorter symbols based on symbol frequency ranks. Usually used post BWT.\n",
           true);
@@ -952,18 +960,17 @@ public class Kanzi {
       printOut("  DNA: same as PACK but triggered only when DNA data is detected.\n", true);
       printOut("", true);
       printOut("Entropy codecs\n", true);
-      printOut("  Huffman: a fast implementation of canonical Huffman. Both encoder and decoder",
-          true);
-      printOut("           use code tables and multi-streams to improve performance.\n", true);
+      printOut("  Huffman0: a fast order 0 implementation of canonical Huffman. Both", true);
+      printOut("            encoder and decoder use code tables and multi-streams to", true);
+      printOut("            improve performance. 'Huffman' is an accepted alias.\n", true);
+      printOut("  Huffman1: an order 1 variant of canonical Huffman using 256 previous-byte", true);
+      printOut("            context models.\n", true);
       printOut("  RANGE: a fast implementation of a static range codec.\n", true);
-      printOut("  ANS: based on Range Asymmetric Numeral Systems by Jarek Duda (specifically",
-          true);
-      printOut(
-          "       an implementation by Fabian Giesen). Works in a similar fashion to the Range",
-          true);
-      printOut(
-          "       codec but uses only 1 state instead of 2, and encodes in reverse byte order.\n",
-          true);
+      printOut("  ANS0: order 0 entropy codec based on Range Asymmetric Numeral Systems", true);
+      printOut("        by Jarek Duda (specifically an implementation by Fabian Giesen).", true);
+      printOut("        Encodes bytes in reverse order using four interleaved ANS states.", true);
+      printOut("        'ANS' is an accepted alias.\n", true);
+      printOut("  ANS1: an order 1 variant of ANS0 using 256 previous-byte context models.\n", true);
       printOut("  FPAQ: a binary arithmetic codec based on FPAQ1 by Matt Mahoney. Uses a simple",
           true);
       printOut("        adaptive order 0 predictor based on frequencies.\n", true);
