@@ -20,9 +20,11 @@ package io.github.flanglet.kanzi.transform;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.Arrays;
 import io.github.flanglet.kanzi.ByteTransform;
 import io.github.flanglet.kanzi.Global;
 import io.github.flanglet.kanzi.Magic;
+import io.github.flanglet.kanzi.Memory;
 import io.github.flanglet.kanzi.SliceByteArray;
 
 
@@ -33,8 +35,9 @@ public final class TextCodec implements ByteTransform {
   private static final int THRESHOLD2 = THRESHOLD1 * THRESHOLD1;
   private static final int THRESHOLD3 = 64;
   private static final int THRESHOLD4 = THRESHOLD3 * 128;
-  private static final int V7_INDEX_BASE2 = 63;
-  private static final int V7_INDEX_BASE3 = 8255;
+  private static final int V7_INDEX_THRESHOLD2 = 63;
+  private static final int V7_INDEX_THRESHOLD3 = 8255;
+  private static final int V8_INDEX_THRESHOLD3 = 14399;
   private static final int MAX_DICT_SIZE = 1 << 19;
   private static final int MAX_WORD_LENGTH = 31;
   private static final int MIN_BLOCK_SIZE = 1024;
@@ -44,12 +47,19 @@ public final class TextCodec implements ByteTransform {
   public static final byte CR = 0x0D;
   public static final byte ESCAPE_TOKEN1 = 0x0F; // dictionary word preceded by space symbol
   public static final byte ESCAPE_TOKEN2 = 0x0E; // toggle upper/lower case of first word char
+  private static final byte ESCAPE_2B_TOKEN1 = 0x1F;
+  private static final byte ESCAPE_2B_TOKEN2 = 0x1E;
+  private static final byte ESCAPE_3B_TOKEN1 = 0x1D;
+  private static final byte ESCAPE_3B_TOKEN2 = 0x1C;
+  private static final byte[] ESCAPES = {
+      ESCAPE_TOKEN2, ESCAPE_TOKEN1, ESCAPE_3B_TOKEN2, ESCAPE_3B_TOKEN1, ESCAPE_2B_TOKEN2, ESCAPE_2B_TOKEN1
+  };
   private static final int HASH1 = 0x7FEB352D;
   private static final int HASH2 = 0x846CA68B;
   private static final byte MASK_FLIP_CASE = (byte) 0x80;
   private static final int MASK_NOT_TEXT = 0x80;
   private static final int MASK_CRLF = 0x40;
-  private static final int MASK_XML_HTML = 0x20;
+  private static final int MASK_ELIDE_LIT_SPACE = 0x20;
   private static final int MASK_TEXT_CODEC = 0x10;
   private static final int MASK_DT = 0x0F;
   private static final int MASK_LENGTH = 0x0007FFFF; // 19 bits
@@ -189,7 +199,7 @@ public final class TextCodec implements ByteTransform {
   public TextCodec() {
     this.ctx = null;
     this.encodingType = 0;
-    this.bsVersion = 7;
+    this.bsVersion = 8;
     this.setEncodingType(1);
   }
 
@@ -197,7 +207,7 @@ public final class TextCodec implements ByteTransform {
   public TextCodec(Map<String, Object> ctx) {
     this.ctx = ctx;
     this.encodingType = 0;
-    this.bsVersion = (ctx == null) ? 7 : (int) ctx.getOrDefault("bsVersion", 7);
+    this.bsVersion = (ctx == null) ? 8 : (int) ctx.getOrDefault("bsVersion", 8);
     this.setEncodingType((ctx == null) ? 1 : (int) ctx.getOrDefault("textcodec", 1));
   }
 
@@ -274,38 +284,8 @@ public final class TextCodec implements ByteTransform {
     if ((strict == false) && (Magic.getType(block, start) != Magic.NO_MAGIC))
       return TextCodec.MASK_NOT_TEXT;
 
-    final int[][] freqs = new int[256][256];
-
-    for (int i = 0; i < 256; i++)
-      freqs[i] = new int[256];
-
-    int prv = 0;
     final int count = end - start;
-    final int end4 = start + (count & -4);
-
-    // Unroll loop
-    for (int i = start; i < end4; i += 4) {
-      final int cur0 = block[i] & 0xFF;
-      final int cur1 = block[i + 1] & 0xFF;
-      final int cur2 = block[i + 2] & 0xFF;
-      final int cur3 = block[i + 3] & 0xFF;
-      freqs0[cur0]++;
-      freqs0[cur1]++;
-      freqs0[cur2]++;
-      freqs0[cur3]++;
-      freqs[prv][cur0]++;
-      freqs[cur0][cur1]++;
-      freqs[cur1][cur2]++;
-      freqs[cur2][cur3]++;
-      prv = cur3;
-    }
-
-    for (int i = end4; i < end; i++) {
-      final int cur = block[i] & 0xFF;
-      freqs0[cur]++;
-      freqs[prv][cur]++;
-      prv = cur;
-    }
+    Global.computeHistogramOrder0(block, start, end, freqs0, false);
 
     // Reject simple alphabets before the text heuristic. Ignore line
     // whitespace so wrapped DNA, Base64, and numeric data are detected too.
@@ -346,47 +326,44 @@ public final class TextCodec implements ByteTransform {
       }
     }
 
-    int res = 0;
-
-    if (notText == true)
-      return res | detectType(freqs0, freqs, count);
-
-    if (nbBinChars <= count - count / 10) {
-      // Check if likely XML/HTML
-      // Another crude test: check that the frequencies of < and > are similar
-      // and 'high enough'. Also check it is worth to attempt replacing ampersand sequences.
-      // Getting this flag wrong results in a very small compression speed degradation.
-      final int f1 = freqs0['<'];
-      final int f2 = freqs0['>'];
-      final int f3 = freqs['&']['a'] + freqs['&']['g'] + freqs['&']['l'] + freqs['&']['q'];
-      final int minFreq = Math.max((count - nbBinChars) >> 9, 2);
-
-      if ((f1 >= minFreq) && (f2 >= minFreq) && (f3 > 0)) {
-        if (f1 < f2) {
-          if (f1 >= f2 - f2 / 100)
-            res |= MASK_XML_HTML;
-        } else if (f2 < f1) {
-          if (f2 >= f1 - f1 / 100)
-            res |= MASK_XML_HTML;
-        } else
-          res |= MASK_XML_HTML;
+    if (notText == true) {
+      final Global.DataType dt = Global.detectSimpleType(count, freqs0);
+      if (dt != Global.DataType.UNDEFINED)
+        return MASK_NOT_TEXT | dt.ordinal();
+      int sum = freqs0[0xC0] + freqs0[0xC1];
+      for (int i = 0xF5; i <= 0xFF; i++)
+        sum += freqs0[i];
+      int sum2 = 0;
+      for (int i = 0x80; i <= 0xBF; i++)
+        sum2 += freqs0[i];
+      if ((sum != 0) || (sum2 < count / 8))
+        return MASK_NOT_TEXT;
+      final int[][] freqs = new int[256][256];
+      int prv = 0;
+      for (int i = start; i < end; i++) {
+        final int cur = block[i] & 0xFF;
+        freqs[prv][cur]++;
+        prv = cur;
       }
+      return detectType(freqs0, freqs, count);
     }
 
-    if ((freqs0[CR] != 0) && (freqs0[CR] == freqs0[LF])) {
-      res |= MASK_CRLF;
+    int res = 0;
 
-      for (int i = 0; i < 256; i++) {
-        if ((i != LF) && (freqs[CR][i]) != 0) {
-          res &= ~MASK_CRLF;
+    if ((freqs0[CR] != 0) && (freqs0[CR] == freqs0[LF])
+        && (block[start] != LF) && (block[end - 1] != CR)) {
+      boolean isCrlf = true;
+      for (int i = start; i < end - 1; i++) {
+        if (block[i] != CR)
+          continue;
+        if (block[i + 1] != LF) {
+          isCrlf = false;
           break;
         }
-
-        if ((i != CR) && (freqs[i][LF]) != 0) {
-          res &= ~MASK_CRLF;
-          break;
-        }
+        i++;
       }
+      if (isCrlf)
+        res |= MASK_CRLF;
     }
 
     return res;
@@ -562,6 +539,7 @@ public final class TextCodec implements ByteTransform {
     private final int staticDictSize;
     private final int logHashSize;
     private final int hashMask;
+    private final int bsVersion;
     private boolean isCRLF; // EOL = CR+LF ?
     private int dictSize;
     private Map<String, Object> ctx;
@@ -573,12 +551,14 @@ public final class TextCodec implements ByteTransform {
       this.dictMap = new DictEntry[0];
       this.dictList = new DictEntry[0];
       this.hashMask = (1 << this.logHashSize) - 1;
+      this.bsVersion = 8;
       this.staticDictSize = STATIC_DICT_WORDS + 2;
     }
 
 
     public TextCodec1(Map<String, Object> ctx) {
       int log = LOG_HASHES_SIZE;
+      int version = 8;
 
       if (ctx != null) {
         // Actual block size
@@ -590,6 +570,7 @@ public final class TextCodec implements ByteTransform {
         final String entropyType = String.valueOf(ctx.getOrDefault("entropy", ""));
         final boolean extraPerf = "TPAQX".equalsIgnoreCase(entropyType);
         log += (extraPerf == true) ? 1 : 0;
+        version = (Integer) ctx.getOrDefault("bsVersion", 8);
       }
 
       this.logHashSize = log;
@@ -597,7 +578,8 @@ public final class TextCodec implements ByteTransform {
       this.dictMap = new DictEntry[0];
       this.dictList = new DictEntry[0];
       this.hashMask = (1 << this.logHashSize) - 1;
-      this.staticDictSize = STATIC_DICT_WORDS + 2;
+      this.bsVersion = version;
+      this.staticDictSize = STATIC_DICT_WORDS + ((version >= 8) ? 6 : 2);
       this.ctx = ctx;
     }
 
@@ -605,14 +587,14 @@ public final class TextCodec implements ByteTransform {
     private void reset(int count) {
       // Select an appropriate initial dictionary size
       final int log = (count < 1024) ? 13 : Math.max(Math.min(Global.log2(count / 128), 18), 13);
-      this.dictSize = 1 << log;
+      final int nbEscapes = (this.bsVersion >= 8) ? 6 : 2;
+      this.dictSize = Math.max(STATIC_DICT_WORDS + nbEscapes, 1 << log);
 
       // Allocate lazily (only if text input detected)
       if (this.dictMap.length < (1 << this.logHashSize)) {
         this.dictMap = new DictEntry[1 << this.logHashSize];
       } else {
-        for (int i = 0; i < this.dictMap.length; i++)
-          this.dictMap[i] = null;
+        Arrays.fill(this.dictMap, null);
       }
 
       if (this.dictList.length < this.dictSize) {
@@ -621,10 +603,10 @@ public final class TextCodec implements ByteTransform {
             Math.min(STATIC_DICTIONARY.length, this.dictSize));
 
         // Add special entries at end of static dictionary
-        this.dictList[STATIC_DICT_WORDS] =
-            new DictEntry(new byte[] {ESCAPE_TOKEN2}, 0, 0, STATIC_DICT_WORDS, 1);
-        this.dictList[STATIC_DICT_WORDS + 1] =
-            new DictEntry(new byte[] {ESCAPE_TOKEN1}, 0, 0, STATIC_DICT_WORDS + 1, 1);
+        for (int i = 0; i < nbEscapes; i++) {
+          this.dictList[STATIC_DICT_WORDS + i] =
+              new DictEntry(new byte[] {ESCAPES[i]}, 0, 0, STATIC_DICT_WORDS + i, 1);
+        }
       }
 
       for (int i = 0; i < this.staticDictSize; i++) {
@@ -632,9 +614,13 @@ public final class TextCodec implements ByteTransform {
         this.dictMap[e.hash & this.hashMask] = e;
       }
 
-      // Pre-allocate all dictionary entries
-      for (int i = this.staticDictSize; i < this.dictSize; i++)
-        this.dictList[i] = new DictEntry(null, -1, 0, i, 0);
+      // Clear dynamic entry references so only populated slots are unmapped on reuse.
+      for (int i = this.staticDictSize; i < this.dictSize; i++) {
+        if (this.dictList[i] == null)
+          this.dictList[i] = new DictEntry(null, -1, 0, 0, 0);
+        else
+          this.dictList[i].buf = null;
+      }
     }
 
 
@@ -758,14 +744,13 @@ public final class TextCodec implements ByteTransform {
               if (((length > 3) || ((length == 3) && (words < THRESHOLD2))) && (e1 == null)) {
                 e = this.dictList[words];
 
-                if ((e.data & MASK_LENGTH) >= this.staticDictSize) {
-                  // Reuse old entry
+                // Unmap only a populated slot.
+                if (e.buf != null)
                   this.dictMap[e.hash & this.hashMask] = null;
-                  e.buf = src;
-                  e.pos = delimAnchor + 1;
-                  e.hash = h1;
-                  e.data = (length << 24) | words;
-                }
+                e.buf = src;
+                e.pos = delimAnchor + 1;
+                e.hash = h1;
+                e.data = (length << 24) | words;
 
                 this.dictMap[h1 & this.hashMask] = e;
                 words++;
@@ -788,8 +773,7 @@ public final class TextCodec implements ByteTransform {
                 break;
               }
 
-              dst[dstIdx++] = (e == e1) ? ESCAPE_TOKEN1 : ESCAPE_TOKEN2;
-              dstIdx = emitWordIndex(dst, dstIdx, e.data & MASK_LENGTH);
+              dstIdx = this.emitWordIndex(dst, dstIdx, e.data & MASK_LENGTH, (e == e1) ? 1 : 0);
               emitAnchor = delimAnchor + 1 + (e.data >>> 24);
             }
           }
@@ -834,7 +818,13 @@ public final class TextCodec implements ByteTransform {
       }
 
       for (int i = this.dictSize; i < newDictSize; i++)
-        this.dictList[i] = new DictEntry(null, -1, 0, i, 0);
+        this.dictList[i] = new DictEntry(null, -1, 0, 0, 0);
+
+      // Rebuild map in the same order after dictionary growth.
+      for (int i = 0; i < this.dictSize; i++) {
+        DictEntry e = this.dictList[i];
+        this.dictMap[e.hash & this.hashMask] = e;
+      }
 
       this.dictSize = newDictSize;
       return true;
@@ -852,21 +842,28 @@ public final class TextCodec implements ByteTransform {
         switch (cur) {
           case ESCAPE_TOKEN1:
           case ESCAPE_TOKEN2:
-            // Emit special word
-            dst[dstIdx++] = ESCAPE_TOKEN1;
-            final int idx =
-                (cur == ESCAPE_TOKEN1) ? this.staticDictSize - 1 : this.staticDictSize - 2;
-            int lenIdx = 2;
-
-            if (idx >= THRESHOLD2)
-              lenIdx = 3;
-            else if (idx < THRESHOLD1)
-              lenIdx = 1;
-
-            if (dstIdx + lenIdx >= dstEnd)
+            if (dstIdx + 3 >= dstEnd)
               return dstEnd + 1;
 
-            dstIdx = emitWordIndex(dst, dstIdx, idx);
+            // Emit special word
+            final int idx = (cur == ESCAPE_TOKEN1) ? STATIC_DICT_WORDS + 1 : STATIC_DICT_WORDS;
+            dstIdx = this.emitWordIndex(dst, dstIdx, idx, 1);
+            break;
+
+          case ESCAPE_3B_TOKEN2:
+          case ESCAPE_3B_TOKEN1:
+          case ESCAPE_2B_TOKEN2:
+          case ESCAPE_2B_TOKEN1:
+            if (this.bsVersion >= 8) {
+              if (dstIdx + 3 >= dstEnd)
+                return dstEnd + 1;
+
+              final int idx2 = STATIC_DICT_WORDS + 2 + (cur & 0xFF) - (ESCAPE_3B_TOKEN2 & 0xFF);
+              dstIdx = this.emitWordIndex(dst, dstIdx, idx2, 1);
+            } else {
+              dst[dstIdx++] = cur;
+            }
+
             break;
 
           case CR:
@@ -884,7 +881,30 @@ public final class TextCodec implements ByteTransform {
     }
 
 
-    private static int emitWordIndex(byte[] dst, int dstIdx, int val) {
+    private int emitWordIndex(byte[] dst, int dstIdx, int val, int mask) {
+      if (this.bsVersion >= 8) {
+        if (val < THRESHOLD1) {
+          dst[dstIdx] = (byte) (ESCAPE_TOKEN2 | mask);
+          dst[dstIdx + 1] = (byte) val;
+          return dstIdx + 2;
+        }
+
+        if (val < THRESHOLD2) {
+          dst[dstIdx] = (byte) (ESCAPE_2B_TOKEN2 | mask);
+          dst[dstIdx + 1] = (byte) (val >> 7);
+          dst[dstIdx + 2] = (byte) (0x80 | (val & 0x7F));
+          return dstIdx + 3;
+        }
+
+        dst[dstIdx] = (byte) (ESCAPE_3B_TOKEN2 | mask);
+        dst[dstIdx + 1] = (byte) (val >> 14);
+        dst[dstIdx + 2] = (byte) ((val >> 7) & 0x7F);
+        dst[dstIdx + 3] = (byte) (0x80 | (val & 0x7F));
+        return dstIdx + 4;
+      }
+
+      dst[dstIdx++] = (byte) (ESCAPE_TOKEN2 | mask);
+
       // Emit word index (varint 5 bits + 7 bits + 7 bits)
       if (val >= THRESHOLD1) {
         if (val >= THRESHOLD2)
@@ -927,54 +947,48 @@ public final class TextCodec implements ByteTransform {
         byte cur = src[srcIdx];
 
         if (isText(cur)) {
-          dst[dstIdx] = cur;
+          // Copy contiguous literal runs in a tight inner loop.
+          dst[dstIdx++] = cur;
           srcIdx++;
-          dstIdx++;
+
+          while ((srcIdx < srcEnd) && (dstIdx < dstEnd) && isText(src[srcIdx]))
+            dst[dstIdx++] = src[srcIdx++];
+
           continue;
         }
 
         if ((srcIdx > delimAnchor + 3) && isDelimiter(cur)) {
           final int length = srcIdx - delimAnchor - 1; // length > 2
 
-          if (length <= MAX_WORD_LENGTH) {
+          // Only hash and probe when the word is eligible for insertion into an empty slot.
+          if ((length <= MAX_WORD_LENGTH) && ((length > 3) || (words < THRESHOLD2))) {
             int h1 = HASH1;
 
             for (int i = delimAnchor + 1; i < srcIdx; i++)
               h1 = h1 * HASH1 ^ src[i] * HASH2;
 
-            // Lookup word in dictionary
-            DictEntry e = null;
-            DictEntry e1 = this.dictMap[h1 & this.hashMask];
+            if (this.dictMap[h1 & this.hashMask] == null) {
+              final DictEntry e = this.dictList[words];
 
-            // A hash collision check is not needed here: insertion is only allowed when
-            // the hash slot is null, so the candidate contents cannot affect the outcome.
-            if ((e1 != null) && (e1.hash == h1) && ((e1.data >>> 24) == length))
-              e = e1;
+              // Unmap a populated slot; v7 and earlier also cleared bucket 0 on first use.
+              if (e.buf != null)
+                this.dictMap[e.hash & this.hashMask] = null;
+              else if (this.bsVersion < 8)
+                this.dictMap[0] = null;
 
-            if (e == null) {
-              // Word not found in the dictionary or hash collision.
-              // Replace entry if not in static dictionary
-              if (((length > 3) || (words < THRESHOLD2)) && (e1 == null)) {
-                e = this.dictList[words];
+              e.buf = src;
+              e.pos = delimAnchor + 1;
+              e.hash = h1;
+              e.data = (length << 24) | words;
 
-                if ((e.data & MASK_LENGTH) >= this.staticDictSize) {
-                  // Reuse old entry
-                  this.dictMap[e.hash & this.hashMask] = null;
-                  e.buf = src;
-                  e.pos = delimAnchor + 1;
-                  e.hash = h1;
-                  e.data = (length << 24) | words;
-                }
+              this.dictMap[h1 & this.hashMask] = e;
+              words++;
+              maxWords = Math.max(maxWords, words);
 
-                this.dictMap[h1 & this.hashMask] = e;
-                words++;
-                maxWords = Math.max(maxWords, words);
-
-                // Dictionary full ? Expand or reset index to end of static dictionary
-                if (words >= this.dictSize) {
-                  if (this.expandDictionary() == false)
-                    words = this.staticDictSize;
-                }
+              // Dictionary full ? Expand or reset index to end of static dictionary
+              if (words >= this.dictSize) {
+                if (this.expandDictionary() == false)
+                  words = this.staticDictSize;
               }
             }
           }
@@ -982,9 +996,9 @@ public final class TextCodec implements ByteTransform {
 
         srcIdx++;
 
-        if ((cur == ESCAPE_TOKEN1) || (cur == ESCAPE_TOKEN2)) {
+        if ((cur == ESCAPE_TOKEN1) || (cur == ESCAPE_TOKEN2)
+            || ((this.bsVersion >= 8) && (cur >= ESCAPE_3B_TOKEN2) && (cur <= ESCAPE_2B_TOKEN1))) {
           // Word in dictionary
-          // Read word index (varint 5 bits + 7 bits + 7 bits)
           if (srcIdx >= srcEnd) {
             res = false;
             break;
@@ -992,7 +1006,53 @@ public final class TextCodec implements ByteTransform {
 
           int idx = src[srcIdx++] & 0xFF;
 
-          if (idx >= 128) {
+          if (this.bsVersion >= 8) {
+            if (cur <= ESCAPE_TOKEN1) {
+              if (idx >= 128) {
+                res = false;
+                break;
+              }
+            } else if (cur >= ESCAPE_2B_TOKEN2) {
+              if (srcIdx >= srcEnd) {
+                res = false;
+                break;
+              }
+
+              final int idx2 = src[srcIdx++] & 0xFF;
+
+              if (((idx & 0x80) != 0) || ((idx2 & 0x80) == 0)) {
+                res = false;
+                break;
+              }
+
+              idx = (idx << 7) | (idx2 & 0x7F);
+
+              if ((idx < THRESHOLD1) || (idx >= maxWords)) {
+                res = false;
+                break;
+              }
+            } else {
+              if (srcEnd - srcIdx < 2) {
+                res = false;
+                break;
+              }
+
+              final int idx2 = src[srcIdx++] & 0xFF;
+              final int idx3 = src[srcIdx++] & 0xFF;
+
+              if (((idx & 0xE0) != 0) || ((idx2 & 0x80) != 0) || ((idx3 & 0x80) == 0)) {
+                res = false;
+                break;
+              }
+
+              idx = (idx << 14) | (idx2 << 7) | (idx3 & 0x7F);
+
+              if ((idx < THRESHOLD2) || (idx >= maxWords)) {
+                res = false;
+                break;
+              }
+            }
+          } else if (idx >= 128) {
             idx &= 0x7F;
 
             if (srcIdx >= srcEnd) {
@@ -1024,36 +1084,47 @@ public final class TextCodec implements ByteTransform {
           final DictEntry e = this.dictList[idx];
           final int length = (e.data >>> 24) & 0xFF;
           final byte[] buf = e.buf;
-
-          // Add space if only delimiter between 2 words (not an escaped delimiter)
-          if ((wordRun == true) && (length > 1))
-            dst[dstIdx++] = ' ';
-
-          // Sanity check
-          if ((e.pos < 0) || (dstIdx + length >= dstEnd)) {
-            res = false;
-            break;
-          }
-
-          // Emit word
-          if (cur != ESCAPE_TOKEN2) {
-            dst[dstIdx++] = buf[e.pos];
-          } else {
-            // Flip case of first character
-            dst[dstIdx++] = (byte) (buf[e.pos] ^ 0x20);
-          }
+          final int pos = e.pos;
 
           if (length > 1) {
-            for (int n = e.pos + 1, l = e.pos + length; n < l; n++, dstIdx++)
-              dst[dstIdx] = buf[n];
+            // Add space if only delimiter between 2 words (not an escaped delimiter)
+            if (wordRun == true)
+              dst[dstIdx++] = ' ';
 
             // Regular word entry
             wordRun = true;
             delimAnchor = srcIdx;
+
+            // Fast inline 8/16-byte copy when both source and destination have headroom.
+            if ((pos >= 0) && (pos + 16 <= buf.length) && (dstIdx + 16 < dstEnd) && (length <= 16)) {
+              Memory.BigEndian.writeLong64(dst, dstIdx, Memory.BigEndian.readLong64(buf, pos));
+
+              if (length > 8)
+                Memory.BigEndian.writeLong64(dst, dstIdx + 8, Memory.BigEndian.readLong64(buf, pos + 8));
+            } else {
+              if ((pos < 0) || (dstIdx + length >= dstEnd)) {
+                res = false;
+                break;
+              }
+
+              System.arraycopy(buf, pos, dst, dstIdx, length);
+            }
+
+            // Flip case of first character ?
+            if ((cur & 1) == 0)
+              dst[dstIdx] ^= 0x20;
+
+            dstIdx += length;
           } else {
-            // Escape entry
+            if ((length == 0) || (pos < 0) || (dstIdx + 1 >= dstEnd)) {
+              res = false;
+              break;
+            }
+
+            // Escape entry (1 byte)
             wordRun = false;
             delimAnchor = srcIdx - 1;
+            dst[dstIdx++] = ((cur & 1) != 0) ? buf[pos] : (byte) (buf[pos] ^ 0x20);
           }
         } else {
           wordRun = false;
@@ -1112,13 +1183,13 @@ public final class TextCodec implements ByteTransform {
       this.dictList = new DictEntry[0];
       this.hashMask = (1 << this.logHashSize) - 1;
       this.staticDictSize = STATIC_DICT_WORDS;
-      this.bsVersion = 7;
+      this.bsVersion = 8;
     }
 
 
     public TextCodec2(Map<String, Object> ctx) {
       int log = LOG_HASHES_SIZE;
-      int version = 7;
+      int version = 8;
 
       if (ctx != null) {
         // Actual block size
@@ -1130,7 +1201,7 @@ public final class TextCodec implements ByteTransform {
         final String entropyType = String.valueOf(ctx.getOrDefault("entropy", ""));
         final boolean extraPerf = "TPAQX".equalsIgnoreCase(entropyType);
         log += (extraPerf == true) ? 1 : 0;
-        version = (Integer) ctx.getOrDefault("bsVersion", 7);
+        version = (Integer) ctx.getOrDefault("bsVersion", 8);
       }
 
       this.logHashSize = log;
@@ -1153,8 +1224,7 @@ public final class TextCodec implements ByteTransform {
       if (this.dictMap.length < (1 << this.logHashSize)) {
         this.dictMap = new DictEntry[1 << this.logHashSize];
       } else {
-        for (int i = 0; i < this.dictMap.length; i++)
-          this.dictMap[i] = null;
+        Arrays.fill(this.dictMap, null);
       }
 
       if (this.dictList.length < this.dictSize) {
@@ -1169,9 +1239,13 @@ public final class TextCodec implements ByteTransform {
         this.dictMap[e.hash & this.hashMask] = e;
       }
 
-      // Pre-allocate all dictionary entries
-      for (int i = this.staticDictSize; i < this.dictSize; i++)
-        this.dictList[i] = new DictEntry(null, -1, 0, i, 0);
+      // Clear dynamic entry references so only populated slots are unmapped on reuse.
+      for (int i = this.staticDictSize; i < this.dictSize; i++) {
+        if (this.dictList[i] == null)
+          this.dictList[i] = new DictEntry(null, -1, 0, 0, 0);
+        else
+          this.dictList[i].buf = null;
+      }
     }
 
 
@@ -1228,12 +1302,20 @@ public final class TextCodec implements ByteTransform {
       this.reset(count);
       final int dstEnd = output.index + this.getMaxEncodedLength(count);
       final int dstEnd3 = dstEnd - 3;
+      final int threshold3 = this.bsVersion >= 8 ? V8_INDEX_THRESHOLD3 : V7_INDEX_THRESHOLD3;
+      boolean elideLitSpace = this.bsVersion >= 8;
+      if (elideLitSpace && (this.ctx != null)) {
+        final Object trObj = this.ctx.get("transform");
+        if ((trObj instanceof String) && ((String) trObj).toUpperCase().contains("BWT"))
+          elideLitSpace = false;
+      }
       int emitAnchor = input.index; // never less than input.index
       int words = this.staticDictSize;
+      boolean prevWasWord = false;
 
       // DOS encoded end of line (CR+LF) ?
       this.isCRLF = (mode & MASK_CRLF) != 0;
-      dst[dstIdx++] = (byte) mode;
+      dst[dstIdx++] = (byte) (elideLitSpace ? (mode | MASK_ELIDE_LIT_SPACE) : mode);
       boolean res = true;
 
       while ((srcIdx < srcEnd) && (src[srcIdx] == ' ')) {
@@ -1295,14 +1377,13 @@ public final class TextCodec implements ByteTransform {
               if (((length > 3) || ((length == 3) && (words < THRESHOLD2))) && (e1 == null)) {
                 e = this.dictList[words];
 
-                if ((e.data & MASK_LENGTH) >= this.staticDictSize) {
-                  // Reuse old entry
+                // Unmap only a populated slot.
+                if (e.buf != null)
                   this.dictMap[e.hash & this.hashMask] = null;
-                  e.buf = src;
-                  e.pos = delimAnchor + 1;
-                  e.hash = h1;
-                  e.data = (length << 24) | words;
-                }
+                e.buf = src;
+                e.pos = delimAnchor + 1;
+                e.hash = h1;
+                e.data = (length << 24) | words;
 
                 this.dictMap[h1 & this.hashMask] = e;
                 words++;
@@ -1315,9 +1396,23 @@ public final class TextCodec implements ByteTransform {
               }
             } else {
               // Word found in the dictionary
-              // Skip space if only delimiter between 2 word references
-              if ((emitAnchor != delimAnchor) || (src[delimAnchor] != ' ')) {
-                dstIdx = this.emitSymbols(src, emitAnchor, dst, dstIdx, delimAnchor + 1, dstEnd);
+              // Skip space for dict+SP+dict, and (when elideLitSpace) dict+SP+lit and lit+SP+dict
+              int emitStart = emitAnchor;
+              int emitEnd = delimAnchor + 1;
+
+              if (elideLitSpace) {
+                if ((prevWasWord == true) && (emitStart < delimAnchor) && (src[emitStart] == ' ') && isText(src[emitStart + 1]))
+                  emitStart++;
+
+                if ((emitStart < delimAnchor) && (src[delimAnchor] == ' ') && isText(src[delimAnchor - 1]))
+                  emitEnd = delimAnchor;
+              }
+
+              if ((emitStart == delimAnchor) && (src[delimAnchor] == ' '))
+                emitEnd = delimAnchor;
+
+              if (emitStart < emitEnd) {
+                dstIdx = this.emitSymbols(src, emitStart, dst, dstIdx, emitEnd, dstEnd);
               }
 
               if (dstIdx >= dstEnd3) {
@@ -1328,8 +1423,9 @@ public final class TextCodec implements ByteTransform {
               // Case flip is encoded as 0x80
               dst[dstIdx] = MASK_FLIP_CASE;
               dstIdx += (e == e1 ? 0 : 1);
-              dstIdx = emitWordIndex(dst, dstIdx, e.data & MASK_LENGTH);
+              dstIdx = emitWordIndex(dst, dstIdx, e.data & MASK_LENGTH, threshold3);
               emitAnchor = delimAnchor + 1 + (e.data >>> 24);
+              prevWasWord = true;
             }
           }
         }
@@ -1341,7 +1437,10 @@ public final class TextCodec implements ByteTransform {
 
       // Emit last symbols
       if (res == true) {
-        final int dIdx = this.emitSymbols(src, emitAnchor, dst, dstIdx, srcEnd, dstEnd);
+        int emitStart = emitAnchor;
+        if (elideLitSpace && (prevWasWord == true) && (emitStart + 1 < srcEnd) && (src[emitStart] == ' ') && isText(src[emitStart + 1]))
+          emitStart++;
+        final int dIdx = this.emitSymbols(src, emitStart, dst, dstIdx, srcEnd, dstEnd);
 
         if (dIdx > dstEnd)
           res = false;
@@ -1373,7 +1472,13 @@ public final class TextCodec implements ByteTransform {
       }
 
       for (int i = this.dictSize; i < newDictSize; i++)
-        this.dictList[i] = new DictEntry(null, -1, 0, i, 0);
+        this.dictList[i] = new DictEntry(null, -1, 0, 0, 0);
+
+      // Rebuild map in the same order after dictionary growth.
+      for (int i = 0; i < this.dictSize; i++) {
+        DictEntry e = this.dictList[i];
+        this.dictMap[e.hash & this.hashMask] = e;
+      }
 
       this.dictSize = newDictSize;
       return true;
@@ -1447,24 +1552,25 @@ public final class TextCodec implements ByteTransform {
     }
 
 
-    private static int emitWordIndex(byte[] dst, int dstIdx, int wIdx) {
+    private static int emitWordIndex(byte[] dst, int dstIdx, int wIdx, int threshold3) {
       // 0x80 is reserved to first symbol case flip
-      if (wIdx < V7_INDEX_BASE2) {
+      if (wIdx < V7_INDEX_THRESHOLD2) {
         dst[dstIdx] = (byte) (0x81 + wIdx);
         return dstIdx + 1;
       }
 
-      if (wIdx < V7_INDEX_BASE3) {
+      if (wIdx < threshold3) {
         // Encode the rank relative to the one-byte range.
-        wIdx -= V7_INDEX_BASE2;
+        wIdx -= V7_INDEX_THRESHOLD2;
         dst[dstIdx] = (byte) (0xC0 | (wIdx >> 8));
         dst[dstIdx + 1] = (byte) wIdx;
         return dstIdx + 2;
       }
 
       // Encode the rank relative to the one- and two-byte ranges.
-      wIdx -= V7_INDEX_BASE3;
-      dst[dstIdx] = (byte) (0xF0 | (wIdx >> 16));
+      wIdx -= threshold3;
+      final int prefix3 = threshold3 == V8_INDEX_THRESHOLD3 ? 0xF8 : 0xF0;
+      dst[dstIdx] = (byte) (prefix3 | (wIdx >> 16));
       dst[dstIdx + 1] = (byte) (wIdx >> 8);
       dst[dstIdx + 2] = (byte) wIdx;
       return dstIdx + 3;
@@ -1484,69 +1590,84 @@ public final class TextCodec implements ByteTransform {
       final byte[] dst = output.array;
       int srcIdx = input.index;
       int dstIdx = output.index;
-      final boolean _isCRLF = (src[srcIdx++] & MASK_CRLF) != 0;
+      final byte mode = src[srcIdx++];
+      final boolean _isCRLF = (mode & MASK_CRLF) != 0;
       this.isCRLF = _isCRLF;
+      final boolean elideLitSpace = (this.bsVersion >= 8) && ((mode & MASK_ELIDE_LIT_SPACE) != 0);
       final int srcEnd = input.index + count;
       final int dstEnd = dst.length;
       int delimAnchor = isText(src[srcIdx]) ? srcIdx - 1 : srcIdx; // previous delimiter
       int words = this.staticDictSize;
       int maxWords = this.staticDictSize;
       boolean wordRun = false;
+      boolean prevWasLit = false;
       boolean res = true;
-      boolean oldEncoding = this.bsVersion < 6;
+      final boolean oldEncoding = this.bsVersion < 6;
+      final boolean rankedEncoding = this.bsVersion >= 7;
+      final int twoByteMask = this.bsVersion >= 8 ? 0x3F : 0x1F;
+      final int threshold3 = this.bsVersion >= 8 ? V8_INDEX_THRESHOLD3 : V7_INDEX_THRESHOLD3;
 
       while ((srcIdx < srcEnd) && (dstIdx < dstEnd)) {
         byte cur = src[srcIdx];
 
         if (isText(cur)) {
-          dst[dstIdx] = cur;
+          if (elideLitSpace && (wordRun == true)) {
+            dst[dstIdx++] = ' ';
+            wordRun = false;
+
+            if (dstIdx >= dstEnd) {
+              res = false;
+              break;
+            }
+          }
+
+          if (elideLitSpace) {
+            delimAnchor = srcIdx - 1;
+            prevWasLit = true;
+          }
+
+          // Copy contiguous literal runs in a tight inner loop.
+          dst[dstIdx++] = cur;
           srcIdx++;
-          dstIdx++;
+
+          while ((srcIdx < srcEnd) && (dstIdx < dstEnd) && isText(src[srcIdx]))
+            dst[dstIdx++] = src[srcIdx++];
+
           continue;
         }
 
-        if ((srcIdx > delimAnchor + 3) && isDelimiter(cur)) {
+        if ((srcIdx > delimAnchor + 3) && (isDelimiter(cur) || (elideLitSpace && prevWasLit && ((cur & 0x80) != 0)))) {
           final int length = srcIdx - delimAnchor - 1; // length > 2
 
-          if (length <= MAX_WORD_LENGTH) {
+          // Only hash and probe when the word is eligible for insertion into an empty slot.
+          if ((length <= MAX_WORD_LENGTH) && ((length > 3) || (words < THRESHOLD2))) {
             int h1 = HASH1;
 
             for (int i = delimAnchor + 1; i < srcIdx; i++)
               h1 = h1 * HASH1 ^ src[i] * HASH2;
 
-            // Lookup word in dictionary
-            DictEntry e = null;
-            DictEntry e1 = this.dictMap[h1 & this.hashMask];
+            if (this.dictMap[h1 & this.hashMask] == null) {
+              final DictEntry e = this.dictList[words];
 
-            // A hash collision check is not needed here: insertion is only allowed when
-            // the hash slot is null, so the candidate contents cannot affect the outcome.
-            if ((e1 != null) && (e1.hash == h1) && ((e1.data >>> 24) == length))
-              e = e1;
+              // Unmap a populated slot; v7 and earlier also cleared bucket 0 on first use.
+              if (e.buf != null)
+                this.dictMap[e.hash & this.hashMask] = null;
+              else if (this.bsVersion < 8)
+                this.dictMap[0] = null;
 
-            if (e == null) {
-              // Word not found in the dictionary or hash collision.
-              // Replace entry if not in static dictionary
-              if (((length > 3) || (words < THRESHOLD2)) && (e1 == null)) {
-                e = this.dictList[words];
+              e.buf = src;
+              e.pos = delimAnchor + 1;
+              e.hash = h1;
+              e.data = (length << 24) | words;
 
-                if ((e.data & MASK_LENGTH) >= this.staticDictSize) {
-                  // Reuse old entry
-                  this.dictMap[e.hash & this.hashMask] = null;
-                  e.buf = src;
-                  e.pos = delimAnchor + 1;
-                  e.hash = h1;
-                  e.data = (length << 24) | words;
-                }
+              this.dictMap[h1 & this.hashMask] = e;
+              words++;
+              maxWords = Math.max(maxWords, words);
 
-                this.dictMap[h1 & this.hashMask] = e;
-                words++;
-                maxWords = Math.max(maxWords, words);
-
-                // Dictionary full ? Expand or reset index to end of static dictionary
-                if (words >= this.dictSize) {
-                  if (this.expandDictionary() == false)
-                    words = this.staticDictSize;
-                }
+              // Dictionary full ? Expand or reset index to end of static dictionary
+              if (words >= this.dictSize) {
+                if (this.expandDictionary() == false)
+                  words = this.staticDictSize;
               }
             }
           }
@@ -1556,6 +1677,10 @@ public final class TextCodec implements ByteTransform {
         byte flipMask = 0;
 
         if ((cur & 0x80) != 0) {
+          if (elideLitSpace && prevWasLit)
+            wordRun = true;
+
+          prevWasLit = false;
           int idx;
 
           // Word in dictionary
@@ -1596,8 +1721,6 @@ public final class TextCodec implements ByteTransform {
               }
             }
           } else {
-            final boolean rankedEncoding = this.bsVersion >= 7;
-
             if (cur == MASK_FLIP_CASE) {
               // Flip first char case
               flipMask = 0x20;
@@ -1611,14 +1734,14 @@ public final class TextCodec implements ByteTransform {
             }
 
             // Read word index
-            // 10xxxxxx => 1 byte
-            // 110xxxxx => 2 bytes
-            // 1111xxxx => 3 bytes
+            // 10xxxxxx => 1 byte (0x81..0xBF)
+            // 11xxxxxx => 2 bytes (0xC0..0xDF in v7, 0xC0..0xF7 in v8)
+            // 1111xxxx => 3 bytes (0xF0..0xFF in v7, 0xF8..0xFF in v8)
             idx = cur & 0x7F;
             final boolean oneByte = idx < 64;
 
             if (idx >= 64) {
-              final boolean threeBytes = idx >= 112;
+              final boolean threeBytes = this.bsVersion >= 8 ? idx >= 120 : idx >= 112;
 
               if (threeBytes) {
                 if (srcEnd - srcIdx < 2) {
@@ -1626,7 +1749,8 @@ public final class TextCodec implements ByteTransform {
                   break;
                 }
 
-                idx = ((idx & 0x0F) << 16) | ((src[srcIdx] & 0xFF) << 8) | (src[srcIdx + 1] & 0xFF);
+                final int threeByteMask = this.bsVersion >= 8 ? 0x07 : 0x0F;
+                idx = ((idx & threeByteMask) << 16) | ((src[srcIdx] & 0xFF) << 8) | (src[srcIdx + 1] & 0xFF);
                 srcIdx += 2;
               } else {
                 if (srcIdx >= srcEnd) {
@@ -1634,7 +1758,12 @@ public final class TextCodec implements ByteTransform {
                   break;
                 }
 
-                idx = ((idx & 0x1F) << 8) | (src[srcIdx] & 0xFF);
+                if ((this.bsVersion < 8) && (idx >= 96)) {
+                  res = false;
+                  break;
+                }
+
+                idx = ((idx & twoByteMask) << 8) | (src[srcIdx] & 0xFF);
                 srcIdx++;
               }
 
@@ -1642,7 +1771,7 @@ public final class TextCodec implements ByteTransform {
                 // Add the rank of the shorter forms. This prevents
                 // zero or negative dictionary indexes for malformed
                 // multi-byte encodings such as C0 00 or F0 00 00.
-                idx += threeBytes ? V7_INDEX_BASE3 : V7_INDEX_BASE2;
+                idx += threeBytes ? threshold3 : V7_INDEX_THRESHOLD2;
 
                 if (idx >= maxWords) {
                   res = false;
@@ -1676,32 +1805,45 @@ public final class TextCodec implements ByteTransform {
           final DictEntry e = this.dictList[idx];
           final int length = (e.data >>> 24) & 0xFF;
           final byte[] buf = e.buf;
-
-          // Add space if only delimiter between 2 words (not an escaped delimiter)
-          if ((wordRun == true) && (length > 1))
-            dst[dstIdx++] = ' ';
-
-          // Sanity check
-          if ((e.pos < 0) || (dstIdx + length >= dstEnd)) {
-            res = false;
-            break;
-          }
-
-          // Flip case of first character
-          dst[dstIdx++] = (byte) (buf[e.pos] ^ flipMask);
+          final int pos = e.pos;
 
           if (length > 1) {
-            // Emit word
-            for (int n = e.pos + 1, l = e.pos + length; n < l; n++, dstIdx++)
-              dst[dstIdx] = buf[n];
+            // Add space if only delimiter between 2 words (not an escaped delimiter)
+            if (wordRun == true)
+              dst[dstIdx++] = ' ';
 
             // Regular word entry
             wordRun = true;
             delimAnchor = srcIdx;
+
+            // Fast inline 8/16-byte copy when both source and destination have headroom.
+            if ((pos >= 0) && (pos + 16 <= buf.length) && (dstIdx + 16 < dstEnd) && (length <= 16)) {
+              Memory.BigEndian.writeLong64(dst, dstIdx, Memory.BigEndian.readLong64(buf, pos));
+
+              if (length > 8)
+                Memory.BigEndian.writeLong64(dst, dstIdx + 8, Memory.BigEndian.readLong64(buf, pos + 8));
+            } else {
+              if ((pos < 0) || (dstIdx + length >= dstEnd)) {
+                res = false;
+                break;
+              }
+
+              System.arraycopy(buf, pos, dst, dstIdx, length);
+            }
+
+            // Flip case of first character
+            dst[dstIdx] ^= flipMask;
+            dstIdx += length;
           } else {
-            // Escape entry
+            if ((length == 0) || (pos < 0) || (dstIdx + 1 >= dstEnd)) {
+              res = false;
+              break;
+            }
+
+            // Escape entry (1 byte)
             wordRun = false;
             delimAnchor = srcIdx - 1;
+            dst[dstIdx++] = (byte) (buf[pos] ^ flipMask);
           }
         } else {
           if (cur == ESCAPE_TOKEN1) {
@@ -1725,6 +1867,7 @@ public final class TextCodec implements ByteTransform {
           }
 
           wordRun = false;
+          prevWasLit = false;
           delimAnchor = srcIdx - 1;
         }
       }
