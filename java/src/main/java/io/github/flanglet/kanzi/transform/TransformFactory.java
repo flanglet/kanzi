@@ -369,6 +369,7 @@ public class TransformFactory {
         return new FSDCodec(ctx);
 
       case PACK_TYPE:
+        ctx.put("packOnlyDNA", false);
         return new AliasCodec(ctx);
 
       case DNA_TYPE:
