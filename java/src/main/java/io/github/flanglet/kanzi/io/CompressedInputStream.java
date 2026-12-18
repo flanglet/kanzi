@@ -73,7 +73,7 @@ public class CompressedInputStream extends InputStream {
   /**
    * The version of the bitstream format used for decompression.
    */
-  private static final int BITSTREAM_FORMAT_VERSION = 7;
+  private static final int BITSTREAM_FORMAT_VERSION = 8;
 
   /**
    * Default buffer size used for reading compressed data.
@@ -705,9 +705,15 @@ public class CompressedInputStream extends InputStream {
     this.readHeader();
 
     try {
+      // Cap per-block decode buffer sizing to outputSize when known and smaller than
+      // blockSize to avoid over-allocating on small streams.
+      final int effBlockSize =
+          ((this.outputSize > 0) && (this.outputSize < this.blockSize)) ? (int) this.outputSize
+              : this.blockSize;
+
       // Add a padding area to manage any block with header or temporarily expanded
       final int blkSize =
-          Math.max(this.blockSize + EXTRA_BUFFER_SIZE, this.blockSize + (this.blockSize >> 4));
+          Math.max(effBlockSize + EXTRA_BUFFER_SIZE, effBlockSize + (effBlockSize >> 4));
 
       // Protect against future concurrent modification of the list of block listeners
       Listener[] blockListeners = this.listeners.toArray(new Listener[this.listeners.size()]);
@@ -736,16 +742,8 @@ public class CompressedInputStream extends InputStream {
           jobsPerTask = new int[] {this.jobs};
         }
 
-        final int bufSize =
-            Math.max(this.blockSize + EXTRA_BUFFER_SIZE, this.blockSize + (this.blockSize >> 4));
-
         // Create as many tasks as empty buffers to decode
         for (int taskId = 0; taskId < nbTasks; taskId++) {
-          if (this.buffers[taskId].array.length < bufSize) {
-            this.buffers[taskId].array = new byte[bufSize];
-            this.buffers[taskId].length = bufSize;
-          }
-
           Map<String, Object> map = new HashMap<>(this.ctx);
           map.put("jobs", jobsPerTask[taskId]);
           this.buffers[taskId].index = 0;
@@ -1207,8 +1205,12 @@ public class CompressedInputStream extends InputStream {
       final byte[] blockHeaderBytes = (blockHeader == null) ? EMPTY_BYTE_ARRAY : blockHeader.bytes;
       final int blockHeaderSize = blockHeaderBytes.length;
 
-      if (data.array.length < Math.max(this.blockSize, r))
-        data.array = new byte[Math.max(this.blockSize, r)];
+      final int reqSize = Math.max(this.blockSize, r);
+
+      if (data.array.length < reqSize) {
+        data.array = new byte[reqSize];
+        data.length = reqSize;
+      }
 
       System.arraycopy(blockHeaderBytes, 0, data.array, 0, blockHeaderSize);
 
@@ -1233,7 +1235,8 @@ public class CompressedInputStream extends InputStream {
         return new Status(data, currentBlockId, 0, 0, 0, null);
 
       ByteArrayInputStream bais = new ByteArrayInputStream(data.array, 0, r);
-      DefaultInputBitStream is = new DefaultInputBitStream(bais, 16384);
+      final int ibsBufSize = Math.min(16384, Math.max(1024, (r + 7) & ~7));
+      DefaultInputBitStream is = new DefaultInputBitStream(bais, ibsBufSize);
       long checksum1 = 0;
       EntropyDecoder ed = null;
 

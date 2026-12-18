@@ -75,7 +75,7 @@ public class CompressedOutputStream extends OutputStream {
 
   // Constant values for compression parameters
   private static final int BITSTREAM_TYPE = 0x4B414E5A; // "KANZ"
-  private static final int BITSTREAM_FORMAT_VERSION = 7;
+  private static final int BITSTREAM_FORMAT_VERSION = 8;
   private static final int COPY_BLOCK_MASK = 0x80;
   private static final int TRANSFORMS_MASK = 0x10;
   private static final int MIN_BITSTREAM_BLOCK_SIZE = 1024;
@@ -211,8 +211,12 @@ public class CompressedOutputStream extends OutputStream {
     this.headless = (Boolean) ctx.getOrDefault("headerless", false);
     ctx.put("bsVersion", BITSTREAM_FORMAT_VERSION);
 
-    // Allocate first buffer and add padding for incompressible blocks
-    final int bufSize = Math.max(this.blockSize + (this.blockSize >> 3), 256 * 1024);
+    // Allocate first buffer and add padding for incompressible blocks.
+    // If input size is known and smaller than blockSize, avoid over-allocating.
+    final int initSize =
+        ((this.inputSize > 0) && (this.inputSize < this.blockSize)) ? (int) this.inputSize
+            : this.blockSize;
+    final int bufSize = Math.max(initSize + (initSize >> 3), 256 * 1024);
     this.buffers[0] = new SliceByteArray(new byte[bufSize], bufSize, 0);
     this.buffers[this.jobs] = new SliceByteArray(new byte[0], 0, 0);
 
@@ -369,6 +373,13 @@ public class CompressedOutputStream extends OutputStream {
 
       if (lenChunk > 0) {
         // Process a chunk of in-buffer data. No access to bitstream required
+        if (this.buffers[this.bufferId].index + lenChunk > this.buffers[this.bufferId].array.length) {
+          final int bufSize = Math.max(this.blockSize + (this.blockSize >> 3), 256 * 1024);
+          this.buffers[this.bufferId].array =
+              java.util.Arrays.copyOf(this.buffers[this.bufferId].array, bufSize);
+          this.buffers[this.bufferId].length = bufSize;
+        }
+
         System.arraycopy(data, off, this.buffers[this.bufferId].array,
             this.buffers[this.bufferId].index, lenChunk);
         this.buffers[this.bufferId].index += lenChunk;
@@ -443,6 +454,13 @@ public class CompressedOutputStream extends OutputStream {
 
           this.processBlock();
         }
+      }
+
+      if (this.buffers[this.bufferId].index >= this.buffers[this.bufferId].array.length) {
+        final int bufSize = Math.max(this.blockSize + (this.blockSize >> 3), 256 * 1024);
+        this.buffers[this.bufferId].array =
+            java.util.Arrays.copyOf(this.buffers[this.bufferId].array, bufSize);
+        this.buffers[this.bufferId].length = bufSize;
       }
 
       this.buffers[this.bufferId].array[this.buffers[this.bufferId].index++] = (byte) b;
@@ -869,7 +887,8 @@ public class CompressedOutputStream extends OutputStream {
         this.data.index = 0;
         CustomByteArrayOutputStream baos =
             new CustomByteArrayOutputStream(this.data.array, this.data.length);
-        DefaultOutputBitStream os = new DefaultOutputBitStream(baos, 16384);
+        final int obsBufSize = Math.min(16384, Math.max(1024, (postTransformLength + 64 + 7) & ~7));
+        DefaultOutputBitStream os = new DefaultOutputBitStream(baos, obsBufSize);
         int headerSkipFlags = skipFlags;
 
         if (transformedCopy == true) {
@@ -970,7 +989,7 @@ public class CompressedOutputStream extends OutputStream {
             this.data.index = 0;
             CustomByteArrayOutputStream copyBaos =
                 new CustomByteArrayOutputStream(this.data.array, this.data.length);
-            DefaultOutputBitStream copyOs = new DefaultOutputBitStream(copyBaos, 16384);
+            DefaultOutputBitStream copyOs = new DefaultOutputBitStream(copyBaos, obsBufSize);
             final int copyMode = mode | COPY_BLOCK_MASK | TRANSFORMS_MASK;
             copyOs.writeBits(copyMode, 8);
 
