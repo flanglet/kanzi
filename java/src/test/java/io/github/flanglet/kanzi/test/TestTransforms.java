@@ -36,6 +36,7 @@ import io.github.flanglet.kanzi.transform.SRT;
 import io.github.flanglet.kanzi.transform.TextCodec;
 import io.github.flanglet.kanzi.transform.TransformFactory;
 import io.github.flanglet.kanzi.transform.ZRLT;
+import io.github.flanglet.kanzi.transform.FRZRLT;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -128,13 +129,13 @@ public class TestTransforms {
     switch (name) {
       case "LZ":
         Map<String, Object> ctx0 = new HashMap<>();
-        ctx0.put("bsVersion", 7);
+        ctx0.put("bsVersion", 8);
         return new LZCodec(ctx0);
 
       case "LZX":
         Map<String, Object> ctx1 = new HashMap<>();
         ctx1.put("lz", TransformFactory.LZX_TYPE);
-        ctx1.put("bsVersion", 7);
+        ctx1.put("bsVersion", 8);
         return new LZCodec(ctx1);
 
       case "LZF":
@@ -151,6 +152,9 @@ public class TestTransforms {
         Map<String, Object> ctx4 = new HashMap<>();
         ctx4.put("lz", TransformFactory.LZPX_TYPE);
         return new LZCodec(ctx4);
+
+      case "FRZRLT":
+        return new FRZRLT();
 
       case "ZRLT":
         return new ZRLT();
@@ -183,7 +187,7 @@ public class TestTransforms {
   }
 
   @ParameterizedTest
-  @CsvSource({"RANK", "MTFT", "SRT", "LZ", "LZX", "LZF", "LZP", "ROLZ", "ROLZX", "ZRLT", "MM", "RLT"})
+  @CsvSource({"RANK", "MTFT", "SRT", "LZ", "LZX", "LZF", "LZP", "ROLZ", "ROLZX", "FRZRLT", "ZRLT", "MM", "RLT"})
   void testCorrectness(String name) {
     byte[] input;
     byte[] output;
@@ -371,7 +375,7 @@ public class TestTransforms {
     encoded[3] = (byte) (size >>> 24);
     encoded[4] = (byte) (((6 - 2) << 1) | 1);
     int idx = 5;
-    encoded[idx++] = (byte) 0x3F;
+    encoded[idx++] = (byte) 0x2F;
     encoded[idx++] = (byte) 255;
     final int extra = distance - 48 - 255;
     encoded[idx++] = (byte) (extra >>> 16);
@@ -385,7 +389,7 @@ public class TestTransforms {
     encoded[idx++] = (byte) payload;
     encoded[idx++] = (byte) (payload >>> 8);
     encoded[idx++] = (byte) (payload >>> 16);
-    encoded[idx++] = (byte) (tailLength + 15);
+    encoded[idx++] = (byte) (tailLength - 1);
 
     for (int i = 0; i < tailLength; i++)
       encoded[idx++] = expected[distance + 6 + i];
@@ -580,6 +584,30 @@ public class TestTransforms {
   }
 
   @Test
+  void testROLZIncompressibleRejectsCleanly() {
+    byte[] raw = new byte[700];
+    int s = 0x12345678;
+
+    for (int i = 0; i < raw.length; i++) {
+      s = s * 1664525 + 1013904223;
+      raw[i] = (byte) (s >>> 24);
+    }
+
+    for (String name : new String[] {"ROLZ", "ROLZX"}) {
+      for (int len = 648; len <= 660; len++) {
+        Map<String, Object> ctx = new HashMap<>();
+        ctx.put("transform", name);
+        ROLZCodec codec = new ROLZCodec(ctx);
+        byte[] dstBuf = new byte[codec.getMaxEncodedLength(len) + 256];
+        SliceByteArray in = new SliceByteArray(raw, len, 0);
+        // Oversized backing array with exact output.length, matching Sequence.forward().
+        SliceByteArray out = new SliceByteArray(dstBuf, len, 0);
+        Assertions.assertFalse(codec.forward(in, out), name + " should fail when data does not compress at length " + len);
+      }
+    }
+  }
+
+  @Test
   void testTextCodecTruncatedSequences() {
     final byte[][] encoded = new byte[][] {
         {0x00, 0x0F},
@@ -626,6 +654,168 @@ public class TestTransforms {
       Assertions.assertEquals(sample.length, reverse.index, "unexpected decoded length for codec " + encType);
       Assertions.assertArrayEquals(sample, decoded, "round-trip mismatch for codec " + encType);
     }
+
+    // Verify TextCodec2 v8 expanded 2-byte index range (0xC0..0xEF, indices 8255..12350)
+    // vs v7 (where 0xE0..0xEF is rejected and indices >= 8255 use 3 bytes).
+    {
+      StringBuilder sb = new StringBuilder(1024 * 256);
+
+      for (int pass = 0; pass < 2; pass++) {
+        for (int w = 0; w < 18000; w++) {
+          int n = w;
+          for (int k = 0; k < 5; k++) {
+            sb.append((char) ('a' + (n % 26)));
+            n /= 26;
+          }
+          sb.append(((w & 7) == 7) ? '.' : ',');
+          sb.append(((w & 15) == 15) ? '\n' : ' ');
+        }
+      }
+
+      byte[] src = sb.toString().getBytes(StandardCharsets.ISO_8859_1);
+      final int len = src.length;
+
+      Map<String, Object> ctx7 = new HashMap<>();
+      ctx7.put("textcodec", 2);
+      ctx7.put("bsVersion", 7);
+      ctx7.put("blockSize", 4 * 1024 * 1024);
+
+      Map<String, Object> ctx8 = new HashMap<>();
+      ctx8.put("textcodec", 2);
+      ctx8.put("bsVersion", 8);
+      ctx8.put("blockSize", 4 * 1024 * 1024);
+
+      TextCodec enc7 = new TextCodec(ctx7);
+      TextCodec enc8 = new TextCodec(ctx8);
+      byte[] out7 = new byte[len];
+      byte[] out8 = new byte[len];
+      SliceByteArray in7 = new SliceByteArray(src, len, 0);
+      SliceByteArray dst7 = new SliceByteArray(out7, len, 0);
+      SliceByteArray in8 = new SliceByteArray(src, len, 0);
+      SliceByteArray dst8 = new SliceByteArray(out8, len, 0);
+
+      Assertions.assertTrue(enc7.forward(in7, dst7));
+      Assertions.assertTrue(enc8.forward(in8, dst8));
+      Assertions.assertTrue(dst8.index < dst7.index, "TextCodec2 v8 did not use 2-byte 0xE0..0xEF range");
+
+      byte[] dec7 = new byte[len];
+      byte[] dec8 = new byte[len];
+      SliceByteArray e7 = new SliceByteArray(out7, dst7.index, 0);
+      SliceByteArray r7 = new SliceByteArray(dec7, len, 0);
+      SliceByteArray e8 = new SliceByteArray(out8, dst8.index, 0);
+      SliceByteArray r8 = new SliceByteArray(dec8, len, 0);
+
+      Assertions.assertTrue(enc7.inverse(e7, r7));
+      Assertions.assertEquals(len, r7.index);
+      Assertions.assertArrayEquals(src, dec7);
+
+      Assertions.assertTrue(enc8.inverse(e8, r8));
+      Assertions.assertEquals(len, r8.index);
+      Assertions.assertArrayEquals(src, dec8);
+
+      SliceByteArray e8As7 = new SliceByteArray(out8, dst8.index, 0);
+      SliceByteArray r8As7 = new SliceByteArray(dec7, len, 0);
+      Assertions.assertFalse(enc7.inverse(e8As7, r8As7), "TextCodec2 v7 decoder should reject 0xE0..0xEF word index byte");
+    }
+
+    // Verify TextCodec1 v7 and v8 round-trips across 1-byte, 2-byte, and 3-byte
+    // word indices (both exact-case and flipped-case) and all 6 literal escape bytes.
+    {
+      StringBuilder sb = new StringBuilder(1024 * 256);
+      final char[] escChars = {0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F};
+
+      for (int pass = 0; pass < 2; pass++) {
+        for (int w = 0; w < 22000; w++) {
+          int n = w;
+          for (int k = 0; k < 5; k++) {
+            char c = (char) ('a' + (n % 26));
+            if ((k == 0) && (pass == 1) && ((w & 1) != 0))
+              c = (char) (c - ('a' - 'A'));
+            sb.append(c);
+            n /= 26;
+          }
+          sb.append(((w & 31) == 0) ? escChars[(w >> 5) % 6] : ',');
+          sb.append(((w & 15) == 15) ? '\n' : ' ');
+        }
+      }
+
+      byte[] src = sb.toString().getBytes(StandardCharsets.ISO_8859_1);
+      final int len = src.length;
+
+      for (int ver = 7; ver <= 8; ver++) {
+        Map<String, Object> ctx = new HashMap<>();
+        ctx.put("textcodec", 1);
+        ctx.put("bsVersion", ver);
+        ctx.put("blockSize", 4 * 1024 * 1024);
+
+        TextCodec codec = new TextCodec(ctx);
+        byte[] out = new byte[codec.getMaxEncodedLength(len)];
+        SliceByteArray in = new SliceByteArray(src, len, 0);
+        SliceByteArray dst = new SliceByteArray(out, out.length, 0);
+
+        Assertions.assertTrue(codec.forward(in, dst), "TextCodec1 v" + ver + " large-vocabulary forward failed");
+
+        byte[] dec = new byte[len];
+        SliceByteArray enc = new SliceByteArray(out, dst.index, 0);
+        SliceByteArray rev = new SliceByteArray(dec, len, 0);
+
+        Assertions.assertTrue(codec.inverse(enc, rev), "TextCodec1 v" + ver + " large-vocabulary inverse failed");
+        Assertions.assertEquals(len, rev.index);
+        Assertions.assertArrayEquals(src, dec);
+      }
+    }
+  }
+
+  @Test
+  void testLZPVersionedWireFormat() {
+    byte[] input = new byte[4096];
+    // Five literals, a distance-one match with extended length, then three literals.
+    byte[] legacy = new byte[25];
+    legacy[5] = (byte) 0xFC;
+    Arrays.fill(legacy, 6, 21, (byte) 0xFE);
+    legacy[21] = (byte) 214;
+
+    for (int version : new int[] {7, 8}) {
+      Map<String, Object> ctx = new HashMap<>();
+      ctx.put("lz", TransformFactory.LZP_TYPE);
+      ctx.put("bsVersion", version);
+      ByteTransform codec = new LZCodec(ctx);
+      int headerSize = (version == 8) ? 1 : 0;
+      byte[] expected = new byte[legacy.length + headerSize];
+
+      if (headerSize != 0)
+        expected[0] = 62;
+
+      System.arraycopy(legacy, 0, expected, headerSize, legacy.length);
+      byte[] fixture = new byte[expected.length + 3];
+      System.arraycopy(expected, 0, fixture, 3, expected.length);
+
+      if (version == 8) {
+        SliceByteArray encoded = new SliceByteArray(new byte[codec.getMaxEncodedLength(input.length) + 3], 3);
+        Assertions.assertTrue(codec.forward(new SliceByteArray(input, 0), encoded), "v" + version);
+        Assertions.assertArrayEquals(expected, Arrays.copyOfRange(encoded.array, 3, encoded.index), "v" + version);
+      }
+
+      SliceByteArray decoded = new SliceByteArray(new byte[input.length + 5], 5);
+      Assertions.assertTrue(codec.inverse(new SliceByteArray(fixture, expected.length, 3), decoded),
+          "v" + version);
+      Assertions.assertEquals(input.length + 5, decoded.index, "v" + version);
+      Assertions.assertArrayEquals(input, Arrays.copyOfRange(decoded.array, 5, decoded.index), "v" + version);
+
+      for (int cut : new int[] {headerSize + 3, headerSize + 6, headerSize + 7}) {
+        Assertions.assertFalse(codec.inverse(new SliceByteArray(fixture, cut, 3),
+            new SliceByteArray(decoded.array, 5)), "v" + version + ", cut=" + cut);
+      }
+    }
+
+    Map<String, Object> ctx = new HashMap<>();
+    ctx.put("lz", TransformFactory.LZP_TYPE);
+    ByteTransform codec = new LZCodec(ctx);
+    byte[] stream = {(byte) 0x80, 0, 0, 0, 0, 0, (byte) 0xFC, 6};
+    SliceByteArray decoded = new SliceByteArray(new byte[13], 0);
+    Assertions.assertTrue(codec.inverse(new SliceByteArray(stream, 0), decoded));
+    Assertions.assertEquals(13, decoded.index);
+    Assertions.assertArrayEquals(new byte[13], decoded.array);
   }
 
   @Test
