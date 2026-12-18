@@ -136,6 +136,9 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
     if (Global.isReservedName(oName))
       throw new IllegalArgumentException("'" + oName + "' is a reserved name");
 
+    if ((File.separatorChar == '/') && "/dev/stdout".equals(oName))
+      oName = STDOUT;
+
     this.outputName = (oName.isEmpty() && STDIN.equalsIgnoreCase(this.inputName)) ? STDOUT : oName;
     Integer iBlockSize = (Integer) map.remove("block");
 
@@ -536,7 +539,7 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
         return "NONE&NONE";
 
       case 1:
-        return "LZX&NONE";
+        return "LZF&NONE";
 
       case 2:
         return "DNA+LZ&HUFFMAN";
@@ -548,10 +551,10 @@ public class BlockCompressor implements Runnable, Callable<Integer> {
         return "TEXT+UTF+EXE+PACK+MM+ROLZ&NONE";
 
       case 5:
-        return "TEXT+UTF+BWT+RANK+ZRLT&ANS0";
+        return "LZP+TEXT+UTF+BWT+FRZRLT&ANS0";
 
       case 6:
-        return "TEXT+UTF+BWT+SRT+ZRLT&FPAQ";
+        return "LZP+TEXT+UTF+BWT+SRT+ZRLT&FPAQ";
 
       case 7:
         return "LZP+TEXT+UTF+BWT+LZP&CM";
