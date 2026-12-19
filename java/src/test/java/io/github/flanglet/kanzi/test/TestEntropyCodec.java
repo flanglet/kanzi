@@ -20,6 +20,8 @@ package io.github.flanglet.kanzi.test;
 
 import io.github.flanglet.kanzi.entropy.BinaryEntropyDecoder;
 import io.github.flanglet.kanzi.entropy.BinaryEntropyEncoder;
+import io.github.flanglet.kanzi.entropy.CMEntropyDecoder;
+import io.github.flanglet.kanzi.entropy.CMEntropyEncoder;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
@@ -124,7 +126,7 @@ public class TestEntropyCodec {
   private static EntropyEncoder getEncoder(String name, OutputBitStream obs) {
     switch (name) {
       case "CM":
-        return new BinaryEntropyEncoder(obs, getPredictor(name));
+        return new CMEntropyEncoder(obs, null);
 
       case "TPAQ":
         return new TPAQEncoder(obs, null);
@@ -163,14 +165,8 @@ public class TestEntropyCodec {
 
     switch (name) {
       case "CM":
-        Predictor pred = getPredictor(name);
-
-        if (pred == null) {
-          System.out.println("No such entropy decoder: " + name);
-          return null;
-        }
-
-        return new BinaryEntropyDecoder(ibs, pred);
+        ctx.put("bsVersion", 8);
+        return new CMEntropyDecoder(ibs, ctx);
 
       case "TPAQ":
         return new TPAQDecoder(ibs, null);
@@ -430,6 +426,29 @@ public class TestEntropyCodec {
     ed.dispose();
     ibs.close();
     Assertions.assertNotEquals(size, res);
+  }
+
+
+  @Test
+  void testCMEntropyBufferGrowth() throws Exception {
+    final int size = 1 << 20;
+    final byte[] values = new byte[size];
+    final byte[] decoded = new byte[size];
+    Arrays.fill(decoded, (byte) 0xAA);
+    ByteArrayOutputStream os = new ByteArrayOutputStream(1 << 15);
+    OutputBitStream obs = new DefaultOutputBitStream(os, 1 << 15);
+    CMEntropyEncoder encoder = new CMEntropyEncoder(obs);
+    Assertions.assertEquals(size, encoder.encode(values, 0, values.length));
+    encoder.dispose();
+    obs.close();
+
+    InputBitStream ibs = new DefaultInputBitStream(new ByteArrayInputStream(os.toByteArray()),
+        1 << 15);
+    CMEntropyDecoder decoder = new CMEntropyDecoder(ibs);
+    Assertions.assertEquals(size, decoder.decode(decoded, 0, decoded.length));
+    decoder.dispose();
+    ibs.close();
+    Assertions.assertArrayEquals(values, decoded);
   }
 
 
