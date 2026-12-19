@@ -46,7 +46,8 @@ import io.github.flanglet.kanzi.entropy.FPAQDecoder;
 import io.github.flanglet.kanzi.entropy.FPAQEncoder;
 import io.github.flanglet.kanzi.entropy.RangeDecoder;
 import io.github.flanglet.kanzi.entropy.RangeEncoder;
-import io.github.flanglet.kanzi.entropy.TPAQPredictor;
+import io.github.flanglet.kanzi.entropy.TPAQDecoder;
+import io.github.flanglet.kanzi.entropy.TPAQEncoder;
 import io.github.flanglet.kanzi.entropy.EntropyUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -113,9 +114,6 @@ public class TestEntropyCodec {
 
 
   private static Predictor getPredictor(String type) {
-    if (type.equals("TPAQ"))
-      return new TPAQPredictor(null);
-
     if (type.equals("CM"))
       return new CMPredictor(null);
 
@@ -126,8 +124,10 @@ public class TestEntropyCodec {
   private static EntropyEncoder getEncoder(String name, OutputBitStream obs) {
     switch (name) {
       case "CM":
-      case "TPAQ":
         return new BinaryEntropyEncoder(obs, getPredictor(name));
+
+      case "TPAQ":
+        return new TPAQEncoder(obs, null);
 
       case "FPAQ":
         return new FPAQEncoder(obs);
@@ -163,7 +163,6 @@ public class TestEntropyCodec {
 
     switch (name) {
       case "CM":
-      case "TPAQ":
         Predictor pred = getPredictor(name);
 
         if (pred == null) {
@@ -172,6 +171,9 @@ public class TestEntropyCodec {
         }
 
         return new BinaryEntropyDecoder(ibs, pred);
+
+      case "TPAQ":
+        return new TPAQDecoder(ibs, null);
 
       case "FPAQ":
         ctx.put("bsVersion", 8);
