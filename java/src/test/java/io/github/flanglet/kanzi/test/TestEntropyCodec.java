@@ -174,6 +174,7 @@ public class TestEntropyCodec {
         return new BinaryEntropyDecoder(ibs, pred);
 
       case "FPAQ":
+        ctx.put("bsVersion", 8);
         return new FPAQDecoder(ibs, ctx);
 
       case "HUFFMAN":

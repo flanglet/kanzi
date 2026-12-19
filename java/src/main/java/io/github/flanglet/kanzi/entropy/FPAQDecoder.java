@@ -114,6 +114,195 @@ public class FPAQDecoder implements EntropyDecoder {
    */
   private final boolean isBsVersion3;
 
+  private static final long MIN_RANGE = 0x0000000001000000L;
+  private final Lane[] lanes;
+
+  private static final class Lane {
+    final int[][] probs = new int[4][256];
+
+    Lane() {
+      for (int[] table : this.probs)
+        Arrays.fill(table, PSCALE >> 1);
+    }
+  }
+
+  private static long readLaneSeed(byte[] buf, int offset) {
+    return ((Memory.BigEndian.readInt32(buf, offset) & MASK_0_32) << 24)
+        | ((buf[offset + 4] & 0xFFL) << 16)
+        | ((buf[offset + 5] & 0xFFL) << 8)
+        | (buf[offset + 6] & 0xFFL);
+  }
+
+  private int decodeV8(byte[] block, int blkptr, int count) {
+    final Lane a = this.lanes[0], b = this.lanes[1], c = this.lanes[2], d = this.lanes[3];
+    final int end = blkptr + count;
+
+    // V8 stores four independently range-coded quarter-lanes per chunk. Their
+    // probability tables persist across chunks, while lane ranges restart.
+    while (blkptr < end) {
+      final int n = Math.min(DEFAULT_CHUNK_SIZE, end - blkptr);
+      final int total = EntropyUtils.readVarInt(this.bitstream);
+
+      if (total < 28 || total > 2 * n + 28)
+        return 0;
+
+      // Reserve a seven-byte seed for every remaining lane.
+      final int sz0 = EntropyUtils.readVarInt(this.bitstream);
+
+      if (sz0 < 7 || sz0 > total - 21)
+        return 0;
+
+      final int sz1 = EntropyUtils.readVarInt(this.bitstream);
+
+      if (sz1 < 7 || sz1 > total - sz0 - 14)
+        return 0;
+
+      final int sz2 = EntropyUtils.readVarInt(this.bitstream);
+
+      if (sz2 < 7 || sz2 > total - sz0 - sz1 - 7)
+        return 0;
+
+      final int sz3 = total - sz0 - sz1 - sz2;
+
+      // Pad 32 zero guard bytes past the payload so per-byte underrun checks
+      // cannot read out of bounds within a single byte (8 bits) of reads.
+      final int required = total + 32;
+
+      if (this.sba.array.length < required) {
+        final int grown = this.sba.array.length + Math.max(this.sba.array.length >>> 2, 1024);
+        this.sba.array = new byte[Math.max(required, grown)];
+      }
+
+      final byte[] buf = this.sba.array;
+      this.bitstream.readBits(buf, 0, total << 3);
+      Arrays.fill(buf, total, required, (byte) 0);
+
+      final int end0 = sz0;
+      final int end1 = end0 + sz1;
+      final int end2 = end1 + sz2;
+      final int end3 = end2 + sz3;
+      int idx0 = 7, idx1 = end0 + 7, idx2 = end1 + 7, idx3 = end2 + 7;
+      long code0 = readLaneSeed(buf, 0);
+      long code1 = readLaneSeed(buf, end0);
+      long code2 = readLaneSeed(buf, end1);
+      long code3 = readLaneSeed(buf, end2);
+      long rng0 = TOP, rng1 = TOP, rng2 = TOP, rng3 = TOP;
+      int[] p0 = a.probs[0], p1 = b.probs[0], p2 = c.probs[0], p3 = d.probs[0];
+      final int q = n >>> 2;
+      final int start1 = blkptr + q;
+      final int start2 = start1 + q;
+      final int start3 = start2 + q;
+
+      for (int i = 0; i < q; i++) {
+        int ctx0 = 1, ctx1 = 1, ctx2 = 1, ctx3 = 1;
+
+        for (int j = 0; j < 8; j++) {
+          final int rate = 5 + (j >>> 2);
+          final int mask = PSCALE - (1 << rate);
+
+          final int pr0 = p0[ctx0];
+          final long bd0 = (rng0 >>> 16) * pr0;
+          final int b0 = (Long.compareUnsigned(code0, bd0) < 0) ? 1 : 0;
+          if (b0 == 0) { rng0 -= bd0; code0 -= bd0; } else { rng0 = bd0; }
+          p0[ctx0] = pr0 - ((pr0 - (mask & -b0)) >> rate);
+          ctx0 = (ctx0 << 1) | b0;
+          if (rng0 < MIN_RANGE) {
+            rng0 <<= 32;
+            code0 = (code0 << 32) | (Memory.BigEndian.readInt32(buf, idx0) & MASK_0_32);
+            idx0 += 4;
+          }
+
+          final int pr1 = p1[ctx1];
+          final long bd1 = (rng1 >>> 16) * pr1;
+          final int b1 = (Long.compareUnsigned(code1, bd1) < 0) ? 1 : 0;
+          if (b1 == 0) { rng1 -= bd1; code1 -= bd1; } else { rng1 = bd1; }
+          p1[ctx1] = pr1 - ((pr1 - (mask & -b1)) >> rate);
+          ctx1 = (ctx1 << 1) | b1;
+          if (rng1 < MIN_RANGE) {
+            rng1 <<= 32;
+            code1 = (code1 << 32) | (Memory.BigEndian.readInt32(buf, idx1) & MASK_0_32);
+            idx1 += 4;
+          }
+
+          final int pr2 = p2[ctx2];
+          final long bd2 = (rng2 >>> 16) * pr2;
+          final int b2 = (Long.compareUnsigned(code2, bd2) < 0) ? 1 : 0;
+          if (b2 == 0) { rng2 -= bd2; code2 -= bd2; } else { rng2 = bd2; }
+          p2[ctx2] = pr2 - ((pr2 - (mask & -b2)) >> rate);
+          ctx2 = (ctx2 << 1) | b2;
+          if (rng2 < MIN_RANGE) {
+            rng2 <<= 32;
+            code2 = (code2 << 32) | (Memory.BigEndian.readInt32(buf, idx2) & MASK_0_32);
+            idx2 += 4;
+          }
+
+          final int pr3 = p3[ctx3];
+          final long bd3 = (rng3 >>> 16) * pr3;
+          final int b3 = (Long.compareUnsigned(code3, bd3) < 0) ? 1 : 0;
+          if (b3 == 0) { rng3 -= bd3; code3 -= bd3; } else { rng3 = bd3; }
+          p3[ctx3] = pr3 - ((pr3 - (mask & -b3)) >> rate);
+          ctx3 = (ctx3 << 1) | b3;
+          if (rng3 < MIN_RANGE) {
+            rng3 <<= 32;
+            code3 = (code3 << 32) | (Memory.BigEndian.readInt32(buf, idx3) & MASK_0_32);
+            idx3 += 4;
+          }
+        }
+
+        if ((idx0 > end0) || (idx1 > end1) || (idx2 > end2) || (idx3 > end3))
+          return 0;
+
+        final int bv0 = ctx0 & 255;
+        final int bv1 = ctx1 & 255;
+        final int bv2 = ctx2 & 255;
+        final int bv3 = ctx3 & 255;
+        block[blkptr + i] = (byte) bv0;
+        block[start1 + i] = (byte) bv1;
+        block[start2 + i] = (byte) bv2;
+        block[start3 + i] = (byte) bv3;
+        p0 = a.probs[bv0 >>> 6];
+        p1 = b.probs[bv1 >>> 6];
+        p2 = c.probs[bv2 >>> 6];
+        p3 = d.probs[bv3 >>> 6];
+      }
+
+      // Decode up to three trailing bytes in lane 3.
+      for (int i = blkptr + (q << 2); i < blkptr + n; i++) {
+        int ctx3 = 1;
+
+        for (int j = 0; j < 8; j++) {
+          final int rate = 5 + (j >>> 2);
+          final int mask = PSCALE - (1 << rate);
+          final int pr3 = p3[ctx3];
+          final long bd3 = (rng3 >>> 16) * pr3;
+          final int b3 = (Long.compareUnsigned(code3, bd3) < 0) ? 1 : 0;
+          if (b3 == 0) { rng3 -= bd3; code3 -= bd3; } else { rng3 = bd3; }
+          p3[ctx3] = pr3 - ((pr3 - (mask & -b3)) >> rate);
+          ctx3 = (ctx3 << 1) | b3;
+          if (rng3 < MIN_RANGE) {
+            rng3 <<= 32;
+            code3 = (code3 << 32) | (Memory.BigEndian.readInt32(buf, idx3) & MASK_0_32);
+            idx3 += 4;
+          }
+        }
+
+        if (idx3 > end3)
+          return 0;
+
+        final int bv3 = ctx3 & 255;
+        block[i] = (byte) bv3;
+        p3 = d.probs[bv3 >>> 6];
+      }
+
+      if ((idx0 != end0) || (idx1 != end1) || (idx2 != end2) || (idx3 != end3))
+        return 0;
+
+      blkptr += n;
+    }
+
+    return count;
+  }
+
   // Keep range and context state local across the bit updates in a chunk.
   private static final class RangeState {
     long low;
@@ -148,16 +337,23 @@ public class FPAQDecoder implements EntropyDecoder {
     this.bitstream = bitstream;
     this.sba = new SliceByteArray(new byte[0], 0);
     this.ctx = 1;
-    this.probs = new int[4][256];
-    this.p = this.probs[0];
+    final int bsVersion = ctx == null ? 8 : (Integer) ctx.getOrDefault("bsVersion", 8);
 
-    for (int i = 0; i < 4; i++)
-      Arrays.fill(this.probs[i], PSCALE >> 1);
+    if (bsVersion >= 8) {
+      this.lanes = new Lane[4];
 
-    int bsVersion = 4;
+      for (int k = 0; k < 4; k++)
+        this.lanes[k] = new Lane();
 
-    if (ctx != null)
-      bsVersion = (Integer) ctx.getOrDefault("bsVersion", 4);
+      this.probs = null;
+    } else {
+      this.lanes = null;
+      this.probs = new int[4][256];
+      this.p = this.probs[0];
+
+      for (int[] table : this.probs)
+        Arrays.fill(table, PSCALE >> 1);
+    }
 
     this.isBsVersion3 = bsVersion < 4;
   }
@@ -176,12 +372,15 @@ public class FPAQDecoder implements EntropyDecoder {
    */
   @Override
   public int decode(byte[] block, int blkptr, int count) {
-    if ((block == null) || (blkptr + count > block.length) || (blkptr < 0) || (count < 0)
-        || (count > MAX_BLOCK_SIZE))
+    if ((block == null) || (blkptr > block.length - count) || (blkptr < 0) || (count < 0)
+        || (count >= MAX_BLOCK_SIZE))
       return -1;
 
     if (count == 0)
       return 0;
+
+    if (this.lanes != null)
+      return decodeV8(block, blkptr, count);
 
     int startChunk = blkptr;
     final int end = blkptr + count;
@@ -267,7 +466,7 @@ public class FPAQDecoder implements EntropyDecoder {
         this.p = p;
       }
 
-      if (this.sba.index > szBytes)
+      if (this.sba.index != szBytes)
         return 0;
 
       startChunk = endChunk;
