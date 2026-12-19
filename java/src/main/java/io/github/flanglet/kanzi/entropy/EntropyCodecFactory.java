@@ -148,10 +148,10 @@ public class EntropyCodecFactory {
         return new BinaryEntropyDecoder(ibs, new CMPredictor(ctx));
 
       case TPAQ_TYPE:
-        return new BinaryEntropyDecoder(ibs, new TPAQPredictor(ctx));
+        return new TPAQDecoder(ibs, ctx, false);
 
       case TPAQX_TYPE:
-        return new BinaryEntropyDecoder(ibs, new TPAQPredictor(ctx));
+        return new TPAQDecoder(ibs, ctx, true);
 
       case NONE_TYPE:
         return new NullEntropyDecoder(ibs);
@@ -202,10 +202,12 @@ public class EntropyCodecFactory {
         return new BinaryEntropyEncoder(obs, new CMPredictor(ctx));
 
       case TPAQ_TYPE:
-        return new BinaryEntropyEncoder(obs, new TPAQPredictor(ctx));
+        // Enable byte bypass by default for regular TPAQ
+        return new TPAQEncoder(obs, ctx, false, true);
 
       case TPAQX_TYPE:
-        return new BinaryEntropyEncoder(obs, new TPAQPredictor(ctx));
+        // Leave byte bypass disabled by default for TPAQX
+        return new TPAQEncoder(obs, ctx, true, false);
 
       case NONE_TYPE:
         return new NullEntropyEncoder(obs);

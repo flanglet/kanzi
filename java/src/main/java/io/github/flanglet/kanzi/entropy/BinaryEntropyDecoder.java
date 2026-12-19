@@ -141,14 +141,32 @@ public class BinaryEntropyDecoder implements EntropyDecoder {
       final int szBytes = EntropyUtils.readVarInt(this.bitstream);
       final long maxEncodedSize = Math.min(((long) chunkSize) << 5, (long) Integer.MAX_VALUE >> 3);
 
-      if ((long) szBytes > maxEncodedSize)
+      if ((szBytes < 0) || ((long) szBytes > maxEncodedSize))
         return -1;
 
-      this.ensureCapacity(szBytes);
       this.current = this.bitstream.readBits(56);
 
-      if (szBytes != 0)
-        this.bitstream.readBits(this.sba.array, 0, 8 * szBytes);
+      if (szBytes <= this.sba.array.length) {
+        if (szBytes != 0)
+          this.bitstream.readBits(this.sba.array, 0, 8 * szBytes);
+      } else {
+        // Read incrementally so a bogus szBytes in a truncated stream cannot
+        // trigger a huge upfront allocation before hitting EOF.
+        int offset = 0;
+
+        while (offset < szBytes) {
+          final int step = Math.max(this.sba.array.length, 65536);
+          final int toRead = Math.min(szBytes - offset, step);
+
+          if (offset + toRead > this.sba.array.length) {
+            this.sba.index = offset;
+            this.ensureCapacity(offset + toRead);
+          }
+
+          this.bitstream.readBits(this.sba.array, offset, 8 * toRead);
+          offset += toRead;
+        }
+      }
 
       this.bufLimit = szBytes;
       this.sba.index = 0;

@@ -76,17 +76,37 @@ import io.github.flanglet.kanzi.Global;
    * @return The improved prediction (probability of 1), scaled.
    */
   int get(int bit, int pr, int ctx) {
+    return this.updateAndGet(bit, Global.STRETCH[pr], ctx);
+  }
+
+  /**
+   * Returns an improved prediction given the current bit, stretched logit prediction, and context.
+   *
+   * @param bit The actual bit observed (0 or 1).
+   * @param logit The stretched prediction (logit).
+   * @param ctx The current context.
+   * @return The improved prediction (probability of 1), scaled.
+   */
+  int getLogit(int bit, int logit, int ctx) {
+    if (logit < -2047)
+      logit = -2047;
+    else if (logit > 2047)
+      logit = 2047;
+
+    return this.updateAndGet(bit, logit, ctx);
+  }
+
+  private int updateAndGet(int bit, int logit, int ctx) {
     // Update probability based on error and learning rate
     final int g = (-bit & 65528) + (bit << this.rate);
     this.data[this.index] += ((g - this.data[this.index]) >> this.rate);
     this.data[this.index + 1] += ((g - this.data[this.index + 1]) >> this.rate);
-    pr = Global.STRETCH[pr];
 
     // Find index: 33*ctx + quantized prediction in [0..32]
-    this.index = ((pr + 2048) >> 7) + (ctx << 5) + ctx;
+    this.index = ((logit + 2048) >> 7) + (ctx << 5) + ctx;
 
     // Return interpolated probability
-    final int w = pr & 127;
+    final int w = logit & 127;
     return (this.data[this.index] * (128 - w) + this.data[this.index + 1] * w) >> 11;
   }
 }
