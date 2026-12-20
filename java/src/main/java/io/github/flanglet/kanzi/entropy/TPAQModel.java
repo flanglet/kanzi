@@ -39,6 +39,7 @@ import java.util.Map;
  */
 final class TPAQModel {
   private static final int MAX_LENGTH = 88;
+  private static final int MAX_CHUNK_SIZE = 1 << 26;
   private static final int BUFFER_SIZE = 64 * 1024 * 1024;
   private static final int HASH_SIZE = 16 * 1024 * 1024;
   private static final int MASK_80808080 = 0x80808080;
@@ -115,6 +116,16 @@ final class TPAQModel {
       1413, 1428, 1442, 1457, 1471, 1486, 1500, 1514, 1529, 1543, 1558, 1572, 1586, 1601, 1615,
       1630, 1644, 1659, 1673, 1687, 1702, 1716, 1731, 1745, 1760, 1774, 1788, 1803, 1817, 1832,
       1846, 1861, 1875, 1889, 1904, 1918, 1933, 1947, 1961, 1976, 1990, 2005, 2019, 2034, 2047,};
+
+  // Shared by TPAQEncoder and TPAQDecoder so chunk boundaries cannot diverge.
+  static int chunkLength(int count) {
+    final int length = Math.max(count, 64);
+
+    if (length >= MAX_CHUNK_SIZE)
+      return (length / 8 < MAX_CHUNK_SIZE) ? count >> 3 : count >> 4;
+
+    return length;
+  }
 
   static int hash(int x, int y) {
     final int h = x * HASH_SEED ^ y * HASH_SEED;

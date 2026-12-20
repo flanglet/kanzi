@@ -33,7 +33,6 @@ public final class TPAQDecoder implements EntropyDecoder {
   private static final long MASK_0_56 = 0x00FFFFFFFFFFFFFFL;
   private static final long MASK_0_32 = 0x00000000FFFFFFFFL;
   private static final int MAX_BLOCK_SIZE = 1 << 30;
-  private static final int MAX_CHUNK_SIZE = 1 << 26;
 
   private final TPAQModel model;
   private long low;
@@ -78,10 +77,7 @@ public final class TPAQDecoder implements EntropyDecoder {
 
     int startChunk = blkptr;
     final int end = blkptr + count;
-    int length = Math.max(count, 64);
-
-    if (length >= MAX_CHUNK_SIZE)
-      length = (length / 8 < MAX_CHUNK_SIZE) ? count >> 3 : count >> 4;
+    final int length = TPAQModel.chunkLength(count);
 
     this.ensureCapacity(length + (length >> 3));
 

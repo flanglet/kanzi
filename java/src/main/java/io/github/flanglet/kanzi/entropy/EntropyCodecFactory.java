@@ -202,12 +202,11 @@ public class EntropyCodecFactory {
         return new CMEntropyEncoder(obs, ctx);
 
       case TPAQ_TYPE:
-        // Enable byte bypass by default for regular TPAQ
-        return new TPAQEncoder(obs, ctx, false, true);
-
       case TPAQX_TYPE:
-        // Leave byte bypass disabled by default for TPAQX
-        return new TPAQEncoder(obs, ctx, true, false);
+        final boolean extra = entropyType == TPAQX_TYPE;
+        final boolean bypass = (ctx == null) ? !extra
+            : ((Integer) ctx.getOrDefault("tpaqByteBypass", extra ? 0 : 1)) != 0;
+        return new TPAQEncoder(obs, ctx, extra, bypass);
 
       case NONE_TYPE:
         return new NullEntropyEncoder(obs);

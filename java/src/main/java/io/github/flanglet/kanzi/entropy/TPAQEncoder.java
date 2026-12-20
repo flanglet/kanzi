@@ -32,7 +32,6 @@ public final class TPAQEncoder implements EntropyEncoder {
   private static final long MASK_0_24 = 0x0000000000FFFFFFL;
   private static final long MASK_0_32 = 0x00000000FFFFFFFFL;
   private static final int MAX_BLOCK_SIZE = 1 << 30;
-  private static final int MAX_CHUNK_SIZE = 1 << 26;
 
   private final TPAQModel model;
   private long low;
@@ -43,12 +42,16 @@ public final class TPAQEncoder implements EntropyEncoder {
   private final SliceByteArray sba;
 
   public TPAQEncoder(OutputBitStream bitstream, Map<String, Object> ctx) {
+    this(bitstream, ctx, false);
+  }
+
+  public TPAQEncoder(OutputBitStream bitstream, Map<String, Object> ctx, boolean byteBypass) {
     this(bitstream, ctx, (ctx != null) && "TPAQX".equals(ctx.getOrDefault("entropy", "NONE")),
-        false);
+        byteBypass);
   }
 
   TPAQEncoder(OutputBitStream bitstream, Map<String, Object> ctx, boolean extra,
-      boolean defaultByteBypass) {
+      boolean byteBypass) {
     if (bitstream == null)
       throw new NullPointerException("TPAQ codec: Invalid null bitstream parameter");
 
@@ -57,9 +60,7 @@ public final class TPAQEncoder implements EntropyEncoder {
     this.high = TOP;
     this.bitstream = bitstream;
     this.disposed = false;
-    final int bypassDefault = defaultByteBypass ? 1 : 0;
-    this.byteBypass = (ctx == null) ? defaultByteBypass
-        : (((Integer) ctx.getOrDefault("tpaqByteBypass", bypassDefault)) != 0);
+    this.byteBypass = byteBypass;
     this.sba = new SliceByteArray(new byte[0], 0);
     // Encoders now emit v8, so always store the selected mode in the entropy payload.
     this.bitstream.writeBits(this.byteBypass ? 1L : 0L, 1);
@@ -76,10 +77,7 @@ public final class TPAQEncoder implements EntropyEncoder {
 
     int startChunk = blkptr;
     final int end = blkptr + count;
-    int length = Math.max(count, 64);
-
-    if (length >= MAX_CHUNK_SIZE)
-      length = (length / 8 < MAX_CHUNK_SIZE) ? count >> 3 : count >> 4;
+    final int length = TPAQModel.chunkLength(count);
 
     final int extra = Math.max(length >> 3, Math.min(length, 1 << 16));
     final long bufSize = (long) length + (long) extra;
