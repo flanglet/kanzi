@@ -145,7 +145,7 @@ public class EntropyCodecFactory {
         return new FPAQDecoder(ibs, ctx);
 
       case CM_TYPE:
-        return new BinaryEntropyDecoder(ibs, new CMPredictor(ctx));
+        return new CMEntropyDecoder(ibs, ctx);
 
       case TPAQ_TYPE:
         return new TPAQDecoder(ibs, ctx, false);
@@ -199,7 +199,7 @@ public class EntropyCodecFactory {
         return new FPAQEncoder(obs, ctx);
 
       case CM_TYPE:
-        return new BinaryEntropyEncoder(obs, new CMPredictor(ctx));
+        return new CMEntropyEncoder(obs, ctx);
 
       case TPAQ_TYPE:
         // Enable byte bypass by default for regular TPAQ
