@@ -160,6 +160,18 @@ public class ROLZCodec implements ByteTransform {
    * @return The next available index in the destination array after the copy.
    */
   private static int emitCopy(byte[] dst, int dstIdx, int ref, int matchLen) {
+    final int dist = dstIdx - ref;
+
+    if ((matchLen >= 16) && (dist >= matchLen)) {
+      System.arraycopy(dst, ref, dst, dstIdx, matchLen);
+      return dstIdx + matchLen;
+    }
+
+    if (dist == 1) {
+      java.util.Arrays.fill(dst, dstIdx, dstIdx + matchLen, dst[ref]);
+      return dstIdx + matchLen;
+    }
+
     while (matchLen >= 4) {
       dst[dstIdx] = dst[ref];
       dst[dstIdx + 1] = dst[ref + 1];
@@ -870,6 +882,11 @@ public class ROLZCodec implements ByteTransform {
         for (int j = 0; j < n; j++)
           dst[dstIdx++] = litBuf.array[litBuf.index++];
 
+        final boolean fastKey2 = (mm == MIN_MATCH3) && (dt == 2);
+        int nextKey = (dstIdx < endChunk)
+            ? ((mm == MIN_MATCH3) ? getKey1(dst, dstIdx - dt) : getKey2(dst, dstIdx - dt))
+            : 0;
+
         // Next chunk
         while (dstIdx < endChunk) {
           // token LLLLLMMM -> L lit length, M match length
@@ -901,17 +918,63 @@ public class ROLZCodec implements ByteTransform {
           }
 
           if (litLen > 0) {
-            int srcInc = 0;
-            final int n0 = dstIdx - output.index;
-            System.arraycopy(litBuf.array, litBuf.index, dst, dstIdx, litLen);
+            if (litLen > endChunk - dstIdx) {
+              output.index = dstIdx;
+              input.index = srcIdx;
+              return false;
+            }
 
-            for (int j = 0; j < litLen; j++) {
-              final int key = (mm == MIN_MATCH3) ? getKey1(dst, dstIdx + j - dt)
-                  : getKey2(dst, dstIdx + j - dt);
-              this.counters[key] = (this.counters[key] + 1) & this.maskChecks;
-              this.matches[(key << this.logPosChecks) + this.counters[key]] = n0 + j;
-              j += (srcInc >> 6);
-              srcInc++;
+            final int n0 = dstIdx - output.index;
+            final byte[] litArr = litBuf.array;
+            final int litIdx = litBuf.index;
+
+            if (fastKey2 == true) {
+              // Register j == 0 using nextKey and read subsequent keys from litArr
+              // to avoid store-to-load forwarding stalls against dst.
+              this.counters[nextKey] = (this.counters[nextKey] + 1) & this.maskChecks;
+              this.matches[(nextKey << this.logPosChecks) + this.counters[nextKey]] = n0;
+
+              if (litLen == 1) {
+                final byte b0 = litArr[litIdx];
+                dst[dstIdx] = b0;
+                nextKey = (nextKey >>> 8) | ((b0 & 0xFF) << 8);
+              } else {
+                System.arraycopy(litArr, litIdx, dst, dstIdx, litLen);
+
+                final int key1 = (nextKey >>> 8) | ((litArr[litIdx] & 0xFF) << 8);
+                this.counters[key1] = (this.counters[key1] + 1) & this.maskChecks;
+                this.matches[(key1 << this.logPosChecks) + this.counters[key1]] = n0 + 1;
+
+                final int limit = Math.min(litLen, 64);
+
+                for (int j = 2; j < limit; j++) {
+                  final int key = getKey1(litArr, litIdx + j - 2);
+                  this.counters[key] = (this.counters[key] + 1) & this.maskChecks;
+                  this.matches[(key << this.logPosChecks) + this.counters[key]] = n0 + j;
+                }
+
+                for (int j = 64, srcInc = 64; j < litLen; j++) {
+                  final int key = getKey1(litArr, litIdx + j - 2);
+                  this.counters[key] = (this.counters[key] + 1) & this.maskChecks;
+                  this.matches[(key << this.logPosChecks) + this.counters[key]] = n0 + j;
+                  j += (srcInc >> 6);
+                  srcInc++;
+                }
+
+                nextKey = getKey1(litArr, litIdx + litLen - 2);
+              }
+            } else {
+              int srcInc = 0;
+              System.arraycopy(litArr, litIdx, dst, dstIdx, litLen);
+
+              for (int j = 0; j < litLen; j++) {
+                final int key = (mm == MIN_MATCH3) ? getKey1(dst, dstIdx + j - dt)
+                    : getKey2(dst, dstIdx + j - dt);
+                this.counters[key] = (this.counters[key] + 1) & this.maskChecks;
+                this.matches[(key << this.logPosChecks) + this.counters[key]] = n0 + j;
+                j += (srcInc >> 6);
+                srcInc++;
+              }
             }
 
             litBuf.index += litLen;
@@ -926,6 +989,9 @@ public class ROLZCodec implements ByteTransform {
               input.index = srcIdx;
               return false;
             }
+
+            if (fastKey2 == false)
+              nextKey = (mm == MIN_MATCH3) ? getKey1(dst, dstIdx - dt) : getKey2(dst, dstIdx - dt);
           }
 
           // Sanity check
@@ -935,16 +1001,31 @@ public class ROLZCodec implements ByteTransform {
             return false;
           }
 
-          final int key =
-              (mm == MIN_MATCH3) ? getKey1(dst, dstIdx - dt) : getKey2(dst, dstIdx - dt);
+          final int key = nextKey;
           final int base = key << this.logPosChecks;
           final int matchIdx = mIdxBuf.array[mIdxBuf.index++] & 0xFF;
           final int ref = output.index
               + this.matches[base + ((this.counters[key] - matchIdx) & this.maskChecks)];
           final int savedIdx = dstIdx;
-          dstIdx = emitCopy(dst, dstIdx, ref, matchLen + this.minMatch);
+          final int copyLen = matchLen + this.minMatch;
+          final int dist = dstIdx - ref;
+
+          if ((dist >= copyLen) && (copyLen >= dt)) {
+            nextKey = (mm == MIN_MATCH3) ? getKey1(dst, ref + copyLen - dt)
+                : getKey2(dst, ref + copyLen - dt);
+          } else if ((fastKey2 == true) && (dist == 1)) {
+            final int b = dst[ref] & 0xFF;
+            nextKey = b | (b << 8);
+          } else {
+            nextKey = -1;
+          }
+
+          dstIdx = emitCopy(dst, dstIdx, ref, copyLen);
           this.counters[key] = (this.counters[key] + 1) & this.maskChecks;
           this.matches[base + this.counters[key]] = savedIdx - output.index;
+
+          if ((nextKey < 0) && (dstIdx < endChunk))
+            nextKey = (mm == MIN_MATCH3) ? getKey1(dst, dstIdx - dt) : getKey2(dst, dstIdx - dt);
         }
 
         if ((tkBuf.index != tkLen) || (mIdxBuf.index != mIdxLen) || (litBuf.index != litLenDecoded)
