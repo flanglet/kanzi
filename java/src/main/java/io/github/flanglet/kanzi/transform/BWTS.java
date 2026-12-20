@@ -26,15 +26,19 @@ import io.github.flanglet.kanzi.SliceByteArray;
 
 /**
  * Bijective version of the Burrows-Wheeler Transform. The main advantage over the regular BWT is
- * that there is no need for a primary index (hence the bijectivity). BWTS is about 10% slower than
- * BWT. Forward transform based on the code at https://code.google.com/p/mk-bwts/ by Neal Burns and
- * DivSufSort (port of libDivSufSort by Yuta Mori).
+ * that there is no need for a primary index (hence the bijectivity). Single-threaded forward is
+ * slightly slower than BWT; inverse is significantly slower because it follows a single LF cycle
+ * without primary indexes. Forward transform based on the code at https://code.google.com/p/mk-bwts/
+ * by Neal Burns and DivSufSort (port of libDivSufSort by Yuta Mori).
  */
 public class BWTS implements ByteTransform {
   private static final int MAX_BLOCK_SIZE = 1024 * 1024 * 1024; // 1 GB
+  private static final int MAX_PACKED_INWORD = 1 << 23; // 8 MiB
+  private static final int MAX_PACKED_BITSET = 1 << 24; // 16 MiB
 
   private int[] buffer1;
   private int[] buffer2;
+  private long[] visited;
   private final int[] buckets;
   private DivSufSort saAlgo;
 
@@ -44,6 +48,7 @@ public class BWTS implements ByteTransform {
   public BWTS() {
     this.buffer1 = new int[0];
     this.buffer2 = new int[0];
+    this.visited = new long[0];
     this.buckets = new int[256];
   }
 
@@ -55,6 +60,7 @@ public class BWTS implements ByteTransform {
   public BWTS(Map<String, Object> ctx) {
     this.buffer1 = new int[0];
     this.buffer2 = new int[0];
+    this.visited = new long[0];
     this.buckets = new int[256];
   }
 
@@ -137,7 +143,7 @@ public class BWTS implements ByteTransform {
           int nextRankStart = sa[testRank + 1];
 
           if ((j > nextRankStart) || (input[srcIdx + j] != input[srcIdx + nextRankStart])
-              || (refRank < isa[nextRankStart + 1]))
+              || (nextRankStart + 1 >= count) || (refRank < isa[nextRankStart + 1]))
             break;
 
           sa[testRank] = nextRankStart;
@@ -211,7 +217,7 @@ public class BWTS implements ByteTransform {
         nextStart++;
       }
 
-      if ((k == size) && (rank < isa[nextStart]))
+      if ((k == size) && ((nextStart >= count) || (rank < isa[nextStart])))
         break;
 
       if ((k < size) && (nextStart < count)
@@ -291,23 +297,75 @@ public class BWTS implements ByteTransform {
       buckets_[i] = sum - buckets_[i];
     }
 
-    for (int i = 0; i < count; i++)
-      lf[i] = buckets_[input[srcIdx + i] & 0xFF]++;
+    if (count <= MAX_PACKED_INWORD) {
+      // <= 8 MiB: pack (next << 8) | src[p] with bit 31 as visited flag
+      // to avoid a second random read (src[p]) per byte.
+      for (int i = 0; i < count; i++) {
+        final int b = input[srcIdx + i] & 0xFF;
+        lf[i] = (buckets_[b]++ << 8) | b;
+      }
 
-    // Build inverse
-    for (int i = 0, j = dstIdx + count - 1; j >= dstIdx; i++) {
-      if (lf[i] < 0)
-        continue;
+      for (int i = 0, j = dstIdx + count - 1; j >= dstIdx; i++) {
+        if (lf[i] < 0)
+          continue;
 
-      int p = i;
+        int p = i;
 
-      do {
-        output[j] = input[srcIdx + p];
-        j--;
-        final int t = lf[p];
-        lf[p] = -1;
-        p = t;
-      } while (lf[p] >= 0);
+        do {
+          final int v = lf[p];
+          lf[p] = v | 0x80000000;
+          output[j--] = (byte) v;
+          p = v >>> 8;
+        } while (lf[p] >= 0);
+      }
+    } else if (count <= MAX_PACKED_BITSET) {
+      // <= 16 MiB: pack (next << 8) | src[p] and keep visited flags in a
+      // compact bitset so the 32-64 MiB table stays read-only during chase.
+      final int nWords = (count + 63) >>> 6;
+
+      if (this.visited.length < nWords)
+        this.visited = new long[nWords];
+
+      final long[] vis = this.visited;
+      java.util.Arrays.fill(vis, 0, nWords, 0L);
+
+      for (int i = 0; i < count; i++) {
+        final int b = input[srcIdx + i] & 0xFF;
+        lf[i] = (buckets_[b]++ << 8) | b;
+      }
+
+      for (int i = 0, j = dstIdx + count - 1; j >= dstIdx; i++) {
+        if (((vis[i >>> 6] >>> (i & 63)) & 1L) != 0L)
+          continue;
+
+        int p = i;
+
+        do {
+          vis[p >>> 6] |= (1L << (p & 63));
+          final int v = lf[p];
+          output[j--] = (byte) v;
+          p = v >>> 8;
+        } while (((vis[p >>> 6] >>> (p & 63)) & 1L) == 0L);
+      }
+    } else {
+      // > 16 MiB: fall back to unpacked LF indices with -1 as visited marker.
+      for (int i = 0; i < count; i++)
+        lf[i] = buckets_[input[srcIdx + i] & 0xFF]++;
+
+      for (int i = 0, j = dstIdx + count - 1; j >= dstIdx; i++) {
+        if (lf[i] < 0)
+          continue;
+
+        int p = i;
+
+        do {
+          output[j] = input[srcIdx + p];
+          j--;
+          final int t = lf[p];
+          lf[p] = -1;
+          p = t;
+        } while (lf[p] >= 0);
+      }
     }
 
     src.index += count;
