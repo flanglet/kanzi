@@ -1495,6 +1495,11 @@ public final class LZCodec implements ByteTransform {
     private static final int MAX_MATCH = 65793;
     private static final int TAIL = 18;
     private static final int MIN_BLOCK_LENGTH = MIN_MATCH + TAIL;
+    // With 8 tag bits in 32-bit hashes[], storing (pos + 1) fits up to 2^24 - 1.
+    // Since anchor <= count - TAIL (count - 18), blocks up to 16 MiB never overflow.
+    private static final int MAX_TAGGED_BLOCK = 1 << 24;
+    private static final int POS_MASK = 0x00FFFFFF;
+    private static final int TAG_MASK = 0xFF000000;
 
     private int[] hashes;
 
@@ -1530,17 +1535,32 @@ public final class LZCodec implements ByteTransform {
         hashLog = 17;
 
       final int hashSize = 1 << hashLog;
-      final int hashShift = 64 - hashLog;
 
       if (this.hashes.length < hashSize)
         this.hashes = new int[hashSize];
 
-      java.util.Arrays.fill(this.hashes, 0, hashSize, -1);
+      final int encoded = (count <= MAX_TAGGED_BLOCK)
+          ? forwardLoop(this.hashes, input.array, input.index, output.array, output.index, count,
+              hashLog, true)
+          : forwardLoop(this.hashes, input.array, input.index, output.array, output.index, count,
+              HASH_LOG, false);
 
-      final int srcIdx0 = input.index;
-      final int dstIdx0 = output.index;
-      final byte[] src = input.array;
-      final byte[] dst = output.array;
+      if (encoded == 0)
+        return false;
+
+      input.index += count;
+      output.index += encoded;
+      return true;
+    }
+
+    private static int forwardLoop(int[] hashes, byte[] src, int srcIdx0, byte[] dst, int dstIdx0,
+        int count, int hashLog, boolean useTag) {
+      final int hashSize = 1 << hashLog;
+      final int hashShift = 64 - hashLog;
+      final int tagShift = 32 - hashLog;
+
+      java.util.Arrays.fill(hashes, 0, hashSize, useTag ? 0 : -1);
+
       final int srcEnd = count - TAIL;
       final int maxDistance = (srcEnd < 4 * 262144) ? 262151 : MAX_DISTANCE;
       int pos = 0;
@@ -1553,8 +1573,27 @@ public final class LZCodec implements ByteTransform {
         int ref = -1;
         final int startPos = pos;
         final long currentWord = Memory.LittleEndian.readLong64(src, srcIdx0 + pos);
-        final int h = hash(currentWord, hashShift);
-        final int candidate = this.hashes[h];
+        final int h;
+        final int candidate;
+        final boolean tagOk0;
+        final int store0;
+
+        if (useTag) {
+          final long prod0 = hashProduct(currentWord);
+          h = (int) (prod0 >>> hashShift);
+          final int tag0 = (int) (prod0 >>> tagShift) & TAG_MASK;
+          final int entry0 = hashes[h];
+          tagOk0 = ((entry0 & TAG_MASK) == tag0);
+          // Empty slot is 0, so (0 & POS_MASK) - 1 yields -1 without a branch.
+          candidate = (entry0 & POS_MASK) - 1;
+          store0 = tag0 | (pos + 1);
+        } else {
+          h = (int) (hashProduct(currentWord) >>> hashShift);
+          candidate = hashes[h];
+          tagOk0 = true;
+          store0 = pos;
+        }
+
         final int pos1 = startPos + 1;
         final long nextWord = currentWord >>> 8;
         final int refAtPos1 = pos1 - repeat;
@@ -1564,21 +1603,21 @@ public final class LZCodec implements ByteTransform {
         // Try only the repeat distance at the next position before the current hash.
         if (matchAtPos1) {
           if (pos - candidate >= MIN_DISTANCE)
-            this.hashes[h] = pos;
+            hashes[h] = store0;
 
           pos = pos1;
           ref = refAtPos1;
         } else {
           final int candidateDistance = pos - candidate;
-          final boolean prefixMatch = (candidate >= 0) && (candidateDistance <= maxDistance)
+          final boolean prefixMatch = tagOk0 && (candidate >= 0) && (candidateDistance <= maxDistance)
               && equals6(currentWord, src, srcIdx0 + candidate);
 
           if (!prefixMatch) {
             // Keep a matching candidate while it is too close to encode; later
             // positions may use it once its distance reaches MIN_DISTANCE.
-            this.hashes[h] = pos;
+            hashes[h] = store0;
           } else if (candidateDistance >= MIN_DISTANCE) {
-            this.hashes[h] = pos;
+            hashes[h] = store0;
             ref = candidate;
           }
 
@@ -1598,7 +1637,7 @@ public final class LZCodec implements ByteTransform {
         if (matchAtPos1) {
           final int candidateDistance = startPos - candidate;
 
-          if ((candidate >= 0) && (candidateDistance >= MIN_DISTANCE)
+          if (tagOk0 && (candidate >= 0) && (candidateDistance >= MIN_DISTANCE)
               && (candidateDistance <= maxDistance)
               && equal4(src, srcIdx0 + startPos + length - 3, srcIdx0 + candidate + length - 3)
               && equals6(currentWord, src, srcIdx0 + candidate)) {
@@ -1616,16 +1655,34 @@ public final class LZCodec implements ByteTransform {
         // Probe the next position and prefer an equally long match there,
         // since it reaches one byte farther. Keep the mandatory literal tail.
         if (length < remaining) {
-          final int h1 = hash(nextWord, hashShift);
-          final int candidate1 = this.hashes[h1];
+          final int h1;
+          final int candidate1;
+          final boolean tagOk1;
+          final int store1;
+
+          if (useTag) {
+            final long prod1 = hashProduct(nextWord);
+            h1 = (int) (prod1 >>> hashShift);
+            final int tag1 = (int) (prod1 >>> tagShift) & TAG_MASK;
+            final int entry1 = hashes[h1];
+            tagOk1 = ((entry1 & TAG_MASK) == tag1);
+            candidate1 = (entry1 & POS_MASK) - 1;
+            store1 = tag1 | (pos1 + 1);
+          } else {
+            h1 = (int) (hashProduct(nextWord) >>> hashShift);
+            candidate1 = hashes[h1];
+            tagOk1 = true;
+            store1 = pos1;
+          }
+
           final int candidateDistance1 = pos1 - candidate1;
 
           // Hash entries always refer to previously scanned positions.
-          final boolean prefixMatch1 = (candidate1 >= 0) && (candidateDistance1 <= maxDistance)
+          final boolean prefixMatch1 = tagOk1 && (candidate1 >= 0) && (candidateDistance1 <= maxDistance)
               && equals6(nextWord, src, srcIdx0 + candidate1);
 
           if (candidateDistance1 >= MIN_DISTANCE) {
-            this.hashes[h1] = pos1;
+            hashes[h1] = store1;
 
             // Test the last four bytes before extending a competing match.
             if (prefixMatch1 && equal4(src, srcIdx0 + pos1 + length - 3,
@@ -1653,7 +1710,7 @@ public final class LZCodec implements ByteTransform {
           } else if (!prefixMatch1) {
             // Keep a matching candidate while it is too close to encode;
             // later positions may use it once its distance reaches MIN_DISTANCE.
-            this.hashes[h1] = pos1;
+            hashes[h1] = store1;
           }
         }
 
@@ -1677,7 +1734,7 @@ public final class LZCodec implements ByteTransform {
             dst[dstIdx0 + encoded++] = (byte) (literals - 1);
           } else {
             if (literals >= (1 << 24))
-              return false;
+              return 0;
 
             dst[dstIdx0 + encoded++] = (byte) 0x2F;
             encoded += writeLength(dst, dstIdx0 + encoded, literals - 48);
@@ -1719,22 +1776,24 @@ public final class LZCodec implements ByteTransform {
 
         anchor = pos + length;
         final long startWord = Memory.LittleEndian.readLong64(src, srcIdx0 + pos + 2);
-        this.hashes[hash(startWord, hashShift)] = pos + 2;
-        this.hashes[hash(startWord >>> 8, hashShift)] = pos + 3;
-        this.hashes[hash(startWord >>> 16, hashShift)] = pos + 4;
+        storeHash(hashes, startWord, hashShift, tagShift, pos + 2, useTag);
+        storeHash(hashes, startWord >>> 8, hashShift, tagShift, pos + 3, useTag);
+        storeHash(hashes, startWord >>> 16, hashShift, tagShift, pos + 4, useTag);
 
         if (length > 10) {
           final int step = 6 + (length >> 5);
 
           for (int p = pos + 6; p < anchor - 4; p += step)
-            this.hashes[hash(src, srcIdx0 + p, hashShift)] = p;
+            storeHash(hashes, Memory.LittleEndian.readLong64(src, srcIdx0 + p), hashShift, tagShift,
+                p, useTag);
         }
 
         final long tailWord = Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 4);
-        this.hashes[hash(tailWord, hashShift)] = anchor - 4;
-        this.hashes[hash(tailWord >>> 8, hashShift)] = anchor - 3;
-        this.hashes[hash(tailWord >>> 16, hashShift)] = anchor - 2;
-        this.hashes[hash(src, srcIdx0 + anchor - 1, hashShift)] = anchor - 1;
+        storeHash(hashes, tailWord, hashShift, tagShift, anchor - 4, useTag);
+        storeHash(hashes, tailWord >>> 8, hashShift, tagShift, anchor - 3, useTag);
+        storeHash(hashes, tailWord >>> 16, hashShift, tagShift, anchor - 2, useTag);
+        storeHash(hashes, Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 1), hashShift,
+            tagShift, anchor - 1, useTag);
         pos = anchor;
         repeat = distance;
         misses = 0;
@@ -1746,7 +1805,7 @@ public final class LZCodec implements ByteTransform {
         dst[dstIdx0 + encoded++] = (byte) (literals - 1);
       } else {
         if (literals >= (1 << 24))
-          return false;
+          return 0;
 
         dst[dstIdx0 + encoded++] = (byte) 0x2F;
         encoded += writeLength(dst, dstIdx0 + encoded, literals - 48);
@@ -1756,13 +1815,11 @@ public final class LZCodec implements ByteTransform {
       encoded += literals;
 
       if (encoded > count - count / 100)
-        return false;
+        return 0;
 
       Memory.LittleEndian.writeInt32(dst, dstIdx0, count);
       dst[dstIdx0 + 4] = (byte) (((MIN_MATCH - 2) << 1) | ((maxDistance == MAX_DISTANCE) ? 1 : 0));
-      input.index += count;
-      output.index += encoded;
-      return true;
+      return encoded;
     }
 
     @Override
@@ -1886,12 +1943,19 @@ public final class LZCodec implements ByteTransform {
       return false;
     }
 
-    private static int hash(long value, int shift) {
-      return (int) (((value << 16) * 0xCF1BBCDCB7A56463L) >>> shift);
+    private static long hashProduct(long value) {
+      return (value << 16) * 0xCF1BBCDCB7A56463L;
     }
 
-    private static int hash(byte[] src, int idx, int shift) {
-      return hash(Memory.LittleEndian.readLong64(src, idx), shift);
+    private static void storeHash(int[] hashes, long value, int hashShift, int tagShift, int pos,
+        boolean useTag) {
+      if (useTag) {
+        final long prod = hashProduct(value);
+        final int tag = (int) (prod >>> tagShift) & TAG_MASK;
+        hashes[(int) (prod >>> hashShift)] = tag | (pos + 1);
+      } else {
+        hashes[(int) (hashProduct(value) >>> hashShift)] = pos;
+      }
     }
 
     private static boolean equals6(long value, byte[] src, int idx) {
