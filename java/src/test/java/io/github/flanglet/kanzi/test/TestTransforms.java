@@ -32,6 +32,7 @@ import io.github.flanglet.kanzi.transform.LZCodec;
 import io.github.flanglet.kanzi.transform.RLT;
 import io.github.flanglet.kanzi.transform.ROLZCodec;
 import io.github.flanglet.kanzi.transform.SBRT;
+import io.github.flanglet.kanzi.transform.Sequence;
 import io.github.flanglet.kanzi.transform.SRT;
 import io.github.flanglet.kanzi.transform.TextCodec;
 import io.github.flanglet.kanzi.transform.TransformFactory;
@@ -621,6 +622,56 @@ public class TestTransforms {
       SliceByteArray output = new SliceByteArray(decoded, 0);
       Assertions.assertFalse(codec.inverse(input, output));
     }
+  }
+
+  @Test
+  void testSequenceFinalOverflowDoesNotAdvanceIndices() {
+    final ByteTransform shrink = new ByteTransform() {
+      @Override
+      public boolean forward(SliceByteArray input, SliceByteArray output) {
+        final int half = input.length / 2;
+        System.arraycopy(input.array, input.index, output.array, output.index, half);
+        input.index += input.length;
+        output.index += half;
+        return true;
+      }
+
+      @Override
+      public boolean inverse(SliceByteArray input, SliceByteArray output) {
+        return false;
+      }
+
+      @Override
+      public int getMaxEncodedLength(int srcLen) {
+        return srcLen;
+      }
+    };
+    final ByteTransform expandSmall = new ByteTransform() {
+      @Override
+      public boolean forward(SliceByteArray input, SliceByteArray output) {
+        input.index += input.length;
+        output.index += 32;
+        return true;
+      }
+
+      @Override
+      public boolean inverse(SliceByteArray input, SliceByteArray output) {
+        return false;
+      }
+
+      @Override
+      public int getMaxEncodedLength(int srcLen) {
+        return (srcLen < 16) ? 64 : srcLen;
+      }
+    };
+
+    Sequence seq = new Sequence(new ByteTransform[] {shrink, expandSmall});
+    SliceByteArray input = new SliceByteArray(new byte[16], 16, 0);
+    SliceByteArray output = new SliceByteArray(new byte[16], 16, 0);
+    Assertions.assertFalse(seq.forward(input, output));
+    Assertions.assertEquals(0, input.index);
+    Assertions.assertEquals(0, output.index);
+    Assertions.assertEquals((byte) 0xFF, seq.getSkipFlags());
   }
 
   @Test

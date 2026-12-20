@@ -123,16 +123,23 @@ public class Sequence implements ByteTransform {
       sa2 = sa[saIdx ^ 1];
     }
 
+    boolean res = true;
+
     if (sa1 != dst) {
-      if (count > sa[1].array.length - sa[1].index)
+      if ((count > dst.array.length - dst.index) || (count > sa1.array.length - sa1.index)) {
         this.skipFlags = SKIP_MASK;
-      else
-        System.arraycopy(sa[0].array, sa[0].index, sa[1].array, sa[1].index, count);
+        res = false;
+      } else if (count > 0) {
+        System.arraycopy(sa1.array, sa1.index, dst.array, dst.index, count);
+      }
     }
 
-    src.index += blockSize;
-    dst.index += count;
-    return this.skipFlags != SKIP_MASK;
+    if (res == true) {
+      src.index += blockSize;
+      dst.index += count;
+    }
+
+    return res && (this.skipFlags != SKIP_MASK);
   }
 
   /**
