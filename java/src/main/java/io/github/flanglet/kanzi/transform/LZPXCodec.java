@@ -496,16 +496,6 @@ final class LZPXCodec implements ByteTransform {
       n += 8;
     }
 
-    if (n + 4 <= maxMatch) {
-      final int diff = Memory.LittleEndian.readInt32(src, srcIdx + n)
-          ^ Memory.LittleEndian.readInt32(src, ref + n);
-
-      if (diff != 0)
-        return n + (Integer.numberOfTrailingZeros(diff) >>> 3);
-
-      n += 4;
-    }
-
     while ((n < maxMatch) && (src[srcIdx + n] == src[ref + n]))
       n++;
 

@@ -471,11 +471,30 @@ public final class LZCodec implements ByteTransform {
             }
           }
 
-          // Extend backwards
-          while ((srcIdx > anchor) && (ref > srcIdx0) && (src[srcIdx - 1] == src[ref - 1])) {
-            bestLen++;
-            ref--;
-            srcIdx--;
+          // Extend backwards: gate on 1 byte first since most matches cannot extend.
+          if ((srcIdx > anchor) && (ref > srcIdx0) && (src[srcIdx - 1] == src[ref - 1])) {
+            int maxBack = Math.min(srcIdx - anchor, ref - srcIdx0);
+            int back = 1;
+
+            while (back + 8 <= maxBack) {
+              final long diff = Memory.BigEndian.readLong64(src, srcIdx - back - 8)
+                  ^ Memory.BigEndian.readLong64(src, ref - back - 8);
+
+              if (diff != 0) {
+                back += Long.numberOfTrailingZeros(diff) >> 3;
+                maxBack = back;
+                break;
+              }
+
+              back += 8;
+            }
+
+            while ((back < maxBack) && (src[srcIdx - back - 1] == src[ref - back - 1]))
+              back++;
+
+            bestLen += back;
+            ref -= back;
+            srcIdx -= back;
           }
 
           if (bestLen > MAX_MATCH) {
