@@ -294,7 +294,7 @@ public class ROLZCodec implements ByteTransform {
     /**
      * The logarithm base 2 of the number of position checks.
      */
-    private static final int LOG_POS_CHECKS = 4;
+    private static final int LOG_POS_CHECKS = 5;
 
     /**
      * The logarithm base 2 of the number of position checks.
@@ -462,8 +462,9 @@ public class ROLZCodec implements ByteTransform {
       final SliceByteArray litBuf =
           new SliceByteArray(new byte[this.getMaxEncodedLength(sizeChunk)], 0);
       final SliceByteArray lenBuf = new SliceByteArray(new byte[sizeChunk / 5], 0);
-      final SliceByteArray mIdxBuf = new SliceByteArray(new byte[sizeChunk / 4], 0);
-      final SliceByteArray tkBuf = new SliceByteArray(new byte[sizeChunk / 4], 0);
+      // With minMatch >= 3, a chunk can hold up to sizeChunk/3 matches plus 1 trailing token.
+      final SliceByteArray mIdxBuf = new SliceByteArray(new byte[sizeChunk / 3], 0);
+      final SliceByteArray tkBuf = new SliceByteArray(new byte[(sizeChunk / 3) + 1], 0);
       CopyingByteArrayOutputStream baos =
           new CopyingByteArrayOutputStream(this.getMaxEncodedLength(sizeChunk));
 
@@ -742,8 +743,9 @@ public class ROLZCodec implements ByteTransform {
       // Pad so readLength() can safely read up to 4 bytes past the logical end
       // once the first byte has been validated.
       final SliceByteArray lenBuf = new SliceByteArray(new byte[(sizeChunk / 5) + 4], 0);
-      final SliceByteArray mIdxBuf = new SliceByteArray(new byte[sizeChunk / 4], 0);
-      final SliceByteArray tkBuf = new SliceByteArray(new byte[sizeChunk / 4], 0);
+      // With minMatch >= 3, a chunk can hold up to sizeChunk/3 matches plus 1 trailing token.
+      final SliceByteArray mIdxBuf = new SliceByteArray(new byte[sizeChunk / 3], 0);
+      final SliceByteArray tkBuf = new SliceByteArray(new byte[(sizeChunk / 3) + 1], 0);
 
       for (int i = 0; i < this.counters.length; i++)
         this.counters[i] = 0;
