@@ -1479,10 +1479,7 @@ public final class LZCodec implements ByteTransform {
      * @param len The number of literals to emit.
      */
     private static void emitLiterals(byte[] src, int srcIdx, byte[] dst, int dstIdx, int len) {
-      // Callers provide trailing padding for this 8-byte copy, which may read
-      // and write up to 7 bytes past the requested literal length.
-      for (int i = 0; i < len; i += 8)
-        arrayChunkCopy(src, srcIdx + i, dst, dstIdx + i);
+      System.arraycopy(src, srcIdx, dst, dstIdx, len);
     }
 
     @Override
@@ -1586,6 +1583,7 @@ public final class LZCodec implements ByteTransform {
       int anchor = 0;
       int encoded = 5;
       int repeat = 0;
+      int repStreak = 0;
       int misses = 0;
 
       while (pos < srcEnd - MIN_MATCH) {
@@ -1773,6 +1771,7 @@ public final class LZCodec implements ByteTransform {
           // Repeat match token 0011MMMM: reuse the last match distance.
           // The fixed prefix is a type marker, not encoded distance bits.
           dst[dstIdx0 + encoded++] = (byte) (0x30 | lenNibble);
+          repStreak++;
         } else {
           // Pack (distance - 8): low two bits in DD, remaining bits in
           // 1/2/3 little-endian bytes. One byte covers distances 8..1031;
@@ -1788,33 +1787,45 @@ public final class LZCodec implements ByteTransform {
 
           if (width > 2)
             dst[dstIdx0 + encoded++] = (byte) (encodedDistance >>> 16);
+
+          repeat = distance;
+          repStreak = 0;
         }
 
         if (lenNibble == 15)
           encoded += writeLength(dst, dstIdx0 + encoded, lenExtra - 15);
 
         anchor = pos + length;
-        final long startWord = Memory.LittleEndian.readLong64(src, srcIdx0 + pos + 2);
-        storeHash(hashes, startWord, hashShift, tagShift, pos + 2, useTag);
-        storeHash(hashes, startWord >>> 8, hashShift, tagShift, pos + 3, useTag);
-        storeHash(hashes, startWord >>> 16, hashShift, tagShift, pos + 4, useTag);
 
-        if (length > 10) {
-          final int step = 6 + (length >> 5);
+        if (repStreak <= 2) {
+          final long startWord = Memory.LittleEndian.readLong64(src, srcIdx0 + pos + 2);
+          storeHash(hashes, startWord, hashShift, tagShift, pos + 2, useTag);
+          storeHash(hashes, startWord >>> 8, hashShift, tagShift, pos + 3, useTag);
+          storeHash(hashes, startWord >>> 16, hashShift, tagShift, pos + 4, useTag);
 
-          for (int p = pos + 6; p < anchor - 4; p += step)
+          if (length > 24) {
+            final int step = 6 + (length >> 4);
+
+            for (int p = pos + 6; p < anchor - 4; p += step)
+              storeHash(hashes, Memory.LittleEndian.readLong64(src, srcIdx0 + p), hashShift, tagShift,
+                  p, useTag);
+          }
+
+          final long tailWord = Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 4);
+          storeHash(hashes, tailWord, hashShift, tagShift, anchor - 4, useTag);
+          storeHash(hashes, tailWord >>> 8, hashShift, tagShift, anchor - 3, useTag);
+          storeHash(hashes, tailWord >>> 16, hashShift, tagShift, anchor - 2, useTag);
+          storeHash(hashes, Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 1), hashShift,
+              tagShift, anchor - 1, useTag);
+        } else if (length > 24) {
+          final int step = 6 + (length >> 4);
+
+          for (int p = pos + 2; p < anchor; p += step)
             storeHash(hashes, Memory.LittleEndian.readLong64(src, srcIdx0 + p), hashShift, tagShift,
                 p, useTag);
         }
 
-        final long tailWord = Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 4);
-        storeHash(hashes, tailWord, hashShift, tagShift, anchor - 4, useTag);
-        storeHash(hashes, tailWord >>> 8, hashShift, tagShift, anchor - 3, useTag);
-        storeHash(hashes, tailWord >>> 16, hashShift, tagShift, anchor - 2, useTag);
-        storeHash(hashes, Memory.LittleEndian.readLong64(src, srcIdx0 + anchor - 1), hashShift,
-            tagShift, anchor - 1, useTag);
         pos = anchor;
-        repeat = distance;
         misses = 0;
       }
 
@@ -1873,90 +1884,158 @@ public final class LZCodec implements ByteTransform {
       final int maxDistance = ((flags & 1) != 0) ? MAX_DISTANCE : 262151;
       final int end = srcIdx0 + count;
       final int oend = dstIdx0 + size;
+      final int oLimit = oend - TAIL;
+      final int oSafe64 = (size >= 64) ? oend - 64 : dstIdx0;
       final SliceByteArray cursor = new SliceByteArray(src, srcIdx0 + 5);
       int ip = cursor.index;
       int op = dstIdx0;
       int repeat = 0;
+      int token = src[ip++] & 0xFF;
 
-      while (ip < end) {
-        final int token = src[ip++] & 0xFF;
-
+      while (true) {
         // 00..2E: literal length minus one; 2F: extended literals.
         // 0011MMMM: repeat distance; FFDDMMMM: explicit distance (FF = 1..3).
-        if (token >= 0x30) {
-          int distance = repeat;
-          final int width = token >>> 6;
-
-          if (width != 0) {
-            if (width > end - ip)
-              return false;
-
-            int value = src[ip++] & 0xFF;
-
-            if (width > 1)
-              value |= (src[ip++] & 0xFF) << 8;
-
-            if (width > 2)
-              value |= (src[ip++] & 0xFF) << 16;
-
-            distance = ((value << 2) | ((token >>> 4) & 3)) + MIN_DISTANCE;
-          }
-
-          int length = token & 15;
-
-          if (length == 15) {
-            cursor.index = ip;
-            final int extra = readLength(cursor, end);
-
-            if (extra < 0)
-              return false;
-
-            ip = cursor.index;
-            length += extra;
-          }
-
-          length += minMatch;
-
-          if ((distance < MIN_DISTANCE) || (distance > maxDistance) || (distance > op - dstIdx0)
-              || (length > oend - op - TAIL))
-            return false;
-
-          for (int i = 0; i < length; i++)
-            dst[op + i] = dst[op + i - distance];
-
-          op += length;
-          repeat = distance;
-        } else {
+        if (token < 0x30) {
           int literals = token + 1;
 
-          if (token == 0x2F) {
-            cursor.index = ip;
-            final int extra = readLength(cursor, end);
+          if ((token < 16) && (oend - op >= 16 + TAIL) && (end - ip >= 16 + TAIL)) {
+            System.arraycopy(src, ip, dst, op, 16);
+            op += literals;
+            ip += literals;
+            // A literal run is normally followed immediately by a match token; skip loop re-dispatch.
+            token = src[ip++] & 0xFF;
 
-            if (extra < 0)
-              return false;
+            if (token < 0x30)
+              continue;
+          } else {
+            if (token == 0x2F) {
+              cursor.index = ip;
+              final int extra = readLength(cursor, end);
 
-            ip = cursor.index;
-            literals = 48 + extra;
-          }
+              if (extra < 0)
+                return false;
 
-          if (literals == end - ip) {
-            if ((literals < TAIL) || (literals != oend - op))
+              ip = cursor.index;
+              literals = 48 + extra;
+            }
+
+            if (literals == end - ip) {
+              if ((literals < TAIL) || (literals != oend - op))
+                return false;
+
+              System.arraycopy(src, ip, dst, op, literals);
+              input.index += count;
+              output.index += size;
+              return true;
+            }
+
+            if ((literals > end - ip - TAIL) || (literals > oLimit - op))
               return false;
 
             System.arraycopy(src, ip, dst, op, literals);
-            input.index += count;
-            output.index += size;
-            return true;
-          }
+            ip += literals;
+            op += literals;
 
-          if ((literals > end - ip - TAIL) || (literals > oend - op - TAIL))
+            if (ip >= end)
+              return false;
+
+            token = src[ip++] & 0xFF;
+
+            if (token < 0x30)
+              continue;
+          }
+        }
+
+        int distance = repeat;
+        final int width = token >>> 6;
+
+        if (width != 0) {
+          if (width > end - ip)
             return false;
 
-          System.arraycopy(src, ip, dst, op, literals);
-          ip += literals;
-          op += literals;
+          int value = src[ip++] & 0xFF;
+
+          if (width > 1)
+            value |= (src[ip++] & 0xFF) << 8;
+
+          if (width > 2)
+            value |= (src[ip++] & 0xFF) << 16;
+
+          distance = ((value << 2) | ((token >>> 4) & 3)) + MIN_DISTANCE;
         }
+
+        int length = token & 15;
+
+        if ((distance < MIN_DISTANCE) || (distance > maxDistance) || (distance > op - dstIdx0))
+          return false;
+
+        if (length == 15) {
+          cursor.index = ip;
+          final int extra = readLength(cursor, end);
+
+          if (extra < 0)
+            return false;
+
+          ip = cursor.index;
+          length += extra;
+        }
+
+        length += minMatch;
+
+        if (length > oLimit - op)
+          return false;
+
+        int ref = op - distance;
+        repeat = distance;
+
+        // For matches up to 20 bytes, a fixed 20-byte copy is safe
+        // because length >= 2 and length <= oend - op - 18 imply op + 20 <= oend.
+        if (length <= 20) {
+          if (distance >= 16) {
+            System.arraycopy(dst, ref, dst, op, 16);
+            System.arraycopy(dst, ref + 16, dst, op + 16, 4);
+          } else {
+            System.arraycopy(dst, ref, dst, op, 8);
+            System.arraycopy(dst, ref + 8, dst, op + 8, 8);
+            System.arraycopy(dst, ref + 16, dst, op + 16, 4);
+          }
+
+          op += length;
+        } else {
+          final int mEnd = op + length;
+
+          if (distance >= 16) {
+            if (mEnd <= oSafe64) {
+              do {
+                System.arraycopy(dst, ref, dst, op, 16);
+                System.arraycopy(dst, ref + 16, dst, op + 16, 16);
+                System.arraycopy(dst, ref + 32, dst, op + 32, 16);
+                System.arraycopy(dst, ref + 48, dst, op + 48, 16);
+                op += 64;
+                ref += 64;
+              } while (op < mEnd);
+            } else {
+              do {
+                System.arraycopy(dst, ref, dst, op, 16);
+                op += 16;
+                ref += 16;
+              } while (op < mEnd);
+            }
+          } else {
+            do {
+              System.arraycopy(dst, ref, dst, op, 8);
+              op += 8;
+              ref += 8;
+            } while (op < mEnd);
+          }
+
+          op = mEnd;
+        }
+
+        if (ip >= end)
+          break;
+
+        token = src[ip++] & 0xFF;
       }
 
       return false;
