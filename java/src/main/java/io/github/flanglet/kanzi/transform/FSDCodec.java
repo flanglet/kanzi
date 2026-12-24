@@ -63,6 +63,83 @@ public class FSDCodec implements ByteTransform {
     return ((a & SWAR_MASK_7F) + (b & SWAR_MASK_7F)) ^ ((a ^ b) & SWAR_MASK_80);
   }
 
+  // Single-pass multi-lane bucketed delta decode for dist == 8 (avoids 7 redundant strided passes over dst).
+  private static int inverseBucketedDelta8(byte[] src, byte[] dst, int dstStart, int dataLength, int srcIdx) {
+    final int tileLength = 8 * (1 << 15);
+    final long m1 = 0x00FF00FF00FF00FFL;
+    final long m2 = 0x0000FFFF0000FFFFL;
+    final long m3 = 0x00000000FFFFFFFFL;
+    final int[] ins = new int[8];
+
+    for (int tileStart = 0; tileStart < dataLength; tileStart += tileLength) {
+      final int tileEnd = tileStart + Math.min(tileLength, dataLength - tileStart);
+      final int firstStart = tileStart + ((tileStart == 0) ? 8 : 0);
+
+      for (int lane = 0; lane < 8; lane++) {
+        ins[lane] = srcIdx;
+        final int fp = firstStart + lane;
+        if (fp < tileEnd)
+          srcIdx += (tileEnd - 1 - fp) / 8 + 1;
+      }
+
+      int pos = firstStart;
+      int oi = 0;
+
+      if (pos < tileEnd) {
+        long prev = Memory.LittleEndian.readLong64(dst, dstStart + pos - 8);
+
+        for (; pos + 64 <= tileEnd; pos += 64, oi += 8) {
+          long r0 = Memory.LittleEndian.readLong64(src, ins[0] + oi);
+          long r1 = Memory.LittleEndian.readLong64(src, ins[1] + oi);
+          long r2 = Memory.LittleEndian.readLong64(src, ins[2] + oi);
+          long r3 = Memory.LittleEndian.readLong64(src, ins[3] + oi);
+          long r4 = Memory.LittleEndian.readLong64(src, ins[4] + oi);
+          long r5 = Memory.LittleEndian.readLong64(src, ins[5] + oi);
+          long r6 = Memory.LittleEndian.readLong64(src, ins[6] + oi);
+          long r7 = Memory.LittleEndian.readLong64(src, ins[7] + oi);
+          // 8x8 byte transpose in 64-bit rows.
+          long t;
+          t = ((r0 >>> 8) ^ r1) & m1; r0 ^= t << 8; r1 ^= t;
+          t = ((r2 >>> 8) ^ r3) & m1; r2 ^= t << 8; r3 ^= t;
+          t = ((r4 >>> 8) ^ r5) & m1; r4 ^= t << 8; r5 ^= t;
+          t = ((r6 >>> 8) ^ r7) & m1; r6 ^= t << 8; r7 ^= t;
+          t = ((r0 >>> 16) ^ r2) & m2; r0 ^= t << 16; r2 ^= t;
+          t = ((r1 >>> 16) ^ r3) & m2; r1 ^= t << 16; r3 ^= t;
+          t = ((r4 >>> 16) ^ r6) & m2; r4 ^= t << 16; r6 ^= t;
+          t = ((r5 >>> 16) ^ r7) & m2; r5 ^= t << 16; r7 ^= t;
+          t = ((r0 >>> 32) ^ r4) & m3; r0 ^= t << 32; r4 ^= t;
+          t = ((r1 >>> 32) ^ r5) & m3; r1 ^= t << 32; r5 ^= t;
+          t = ((r2 >>> 32) ^ r6) & m3; r2 ^= t << 32; r6 ^= t;
+          t = ((r3 >>> 32) ^ r7) & m3; r3 ^= t << 32; r7 ^= t;
+          prev = addBytesSwar64(prev, unzigzagSwar64(r0)); Memory.LittleEndian.writeLong64(dst, dstStart + pos +  0, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r1)); Memory.LittleEndian.writeLong64(dst, dstStart + pos +  8, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r2)); Memory.LittleEndian.writeLong64(dst, dstStart + pos + 16, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r3)); Memory.LittleEndian.writeLong64(dst, dstStart + pos + 24, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r4)); Memory.LittleEndian.writeLong64(dst, dstStart + pos + 32, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r5)); Memory.LittleEndian.writeLong64(dst, dstStart + pos + 40, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r6)); Memory.LittleEndian.writeLong64(dst, dstStart + pos + 48, prev);
+          prev = addBytesSwar64(prev, unzigzagSwar64(r7)); Memory.LittleEndian.writeLong64(dst, dstStart + pos + 56, prev);
+        }
+
+        for (; pos + 8 <= tileEnd; pos += 8, oi++) {
+          final long v = (src[ins[0] + oi] & 0xFFL)       | ((src[ins[1] + oi] & 0xFFL) << 8)  |
+                         ((src[ins[2] + oi] & 0xFFL) << 16) | ((src[ins[3] + oi] & 0xFFL) << 24) |
+                         ((src[ins[4] + oi] & 0xFFL) << 32) | ((src[ins[5] + oi] & 0xFFL) << 40) |
+                         ((src[ins[6] + oi] & 0xFFL) << 48) | ((src[ins[7] + oi] & 0xFFL) << 56);
+          prev = addBytesSwar64(prev, unzigzagSwar64(v));
+          Memory.LittleEndian.writeLong64(dst, dstStart + pos, prev);
+        }
+      }
+
+      for (int lane = 0; pos < tileEnd; pos++, lane++) {
+        final int v = src[ins[lane] + oi] & 0xFF;
+        dst[dstStart + pos] = (byte) ((dst[dstStart + pos - 8] & 0xFF) + ((v >>> 1) ^ -(v & 1)));
+      }
+    }
+
+    return srcIdx;
+  }
+
   private static void sampleHistograms(byte[] src, int start, int count10, int count5, int[][] histo) {
     for (int s = 0; s < 3; s++) {
       int base = start + s * (2 * count5);
@@ -262,12 +339,13 @@ public class FSDCodec implements ByteTransform {
     if (count < MIN_LENGTH)
       return false;
 
+    Global.DataType dt = Global.DataType.UNDEFINED;
+
     if (this.ctx != null) {
-      Global.DataType dt =
-          (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
+      dt = (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
 
       if ((dt != Global.DataType.UNDEFINED) && (dt != Global.DataType.MULTIMEDIA)
-          && (dt != Global.DataType.BIN))
+          && (dt != Global.DataType.BIN) && (dt != Global.DataType.NUMERIC))
         return false;
     }
 
@@ -306,7 +384,7 @@ public class FSDCodec implements ByteTransform {
 
     // If not better, quick exit
     if (ent[minIdx] >= ent[0]) {
-      if (this.ctx != null)
+      if ((this.ctx != null) && (dt == Global.DataType.UNDEFINED))
         this.ctx.put("dataType", Global.detectSimpleType(3 * count10, histo[0]));
 
       return false;
@@ -346,31 +424,97 @@ public class FSDCodec implements ByteTransform {
 
     Arrays.fill(histo[1], 0);
     Arrays.fill(histo[2], 0);
-    int start1=output.index+count5;
-    int start2=output.index+3*count5;
-    int oi=0;
-    for (;oi+4<=count10;oi+=4) {
-      int v1=Memory.LittleEndian.readInt32(dst,start1+oi);
-      int v2=Memory.LittleEndian.readInt32(dst,start2+oi);
-      histo[1][(v1 >>> 0) & 0xFF]++;
-      histo[2][(v1 >>> 8) & 0xFF]++;
-      histo[1][(v1 >>> 16) & 0xFF]++;
-      histo[2][(v1 >>> 24) & 0xFF]++;
-      histo[1][(v2 >>> 0) & 0xFF]++;
-      histo[2][(v2 >>> 8) & 0xFF]++;
-      histo[1][(v2 >>> 16) & 0xFF]++;
-      histo[2][(v2 >>> 24) & 0xFF]++;
-    }
-    for (;oi<count10;oi++) {
-      histo[1][dst[start1+oi]&0xFF]++;
-      histo[2][dst[start2+oi]&0xFF]++;
-    }
-    for (int b=0;b<256;b++) histo[1][b]+=histo[2][b];
+    int sampleCount = 0;
 
-    final int entropy = Global.computeFirstOrderEntropy1024(count5, histo[1]);
+    if (bucketed) {
+      // Bucketed output groups each phase into contiguous 32 KiB lanes per tile, so two
+      // raw windows in dst can skip or overweight lanes when count10 < tileLength.
+      final int bucketLength = 1 << 15;
+      final int tileLength = dist * bucketLength;
+      final int fullTiles = count / tileLength;
+      final int[] tiles = new int[2];
+      int nTiles = 1;
+
+      if (fullTiles >= 2) {
+        // Sample two distant full tiles (at ~25% and ~75%) to capture variation across the block.
+        tiles[0] = fullTiles / 4;
+        tiles[1] = (3 * fullTiles) / 4;
+        nTiles = 2;
+      } else {
+        // Small block (< 2 full tiles): fall back to tile 0 (may be partial).
+        tiles[0] = 0;
+      }
+
+      // Cap total sampled bytes at count5 (20%), split evenly across chosen tiles and lanes.
+      final int perTileBudget = count5 / nTiles;
+
+      for (int t = 0; t < nTiles; t++) {
+        final int tileStart = tiles[t] * tileLength;
+        final int tileEnd = tileStart + Math.min(tileLength, count - tileStart);
+        // Tile 0 skips the first dist bytes copied verbatim right after the 2-byte header.
+        final int firstStart = tileStart + ((tileStart == 0) ? dist : 0);
+        // Use the shortest lane length in this tile so every lane contributes the exact same count.
+        final int minLaneLen = (tileEnd - firstStart) / dist;
+        final int win = Math.min(minLaneLen, perTileBudget / dist);
+
+        if (win <= 0)
+          continue;
+
+        // Output offset of tileStart in dst is output.index + 2 + firstStart.
+        int cur = output.index + 2 + firstStart;
+
+        for (int lane = 0; lane < dist; lane++) {
+          int oi = 0;
+
+          for (; oi + 4 <= win; oi += 4) {
+            final int v = Memory.LittleEndian.readInt32(dst, cur + oi);
+            histo[1][(v >>> 0) & 0xFF]++;
+            histo[2][(v >>> 8) & 0xFF]++;
+            histo[1][(v >>> 16) & 0xFF]++;
+            histo[2][(v >>> 24) & 0xFF]++;
+          }
+
+          for (; oi < win; oi++)
+            histo[1][dst[cur + oi] & 0xFF]++;
+
+          // Advance cur by this lane's exact length (may be 1 byte longer than minLaneLen in a partial tile).
+          final int fp = firstStart + lane;
+          if (fp < tileEnd)
+            cur += (tileEnd - 1 - fp) / dist + 1;
+          sampleCount += win;
+        }
+      }
+    } else {
+      // Interleaved output mixes all lanes uniformly, so two contiguous count10 windows are unbiased.
+      int start1 = output.index + count5;
+      int start2 = output.index + 3 * count5;
+      int oi = 0;
+      for (; oi + 4 <= count10; oi += 4) {
+        int v1 = Memory.LittleEndian.readInt32(dst, start1 + oi);
+        int v2 = Memory.LittleEndian.readInt32(dst, start2 + oi);
+        histo[1][(v1 >>> 0) & 0xFF]++;
+        histo[2][(v1 >>> 8) & 0xFF]++;
+        histo[1][(v1 >>> 16) & 0xFF]++;
+        histo[2][(v1 >>> 24) & 0xFF]++;
+        histo[1][(v2 >>> 0) & 0xFF]++;
+        histo[2][(v2 >>> 8) & 0xFF]++;
+        histo[1][(v2 >>> 16) & 0xFF]++;
+        histo[2][(v2 >>> 24) & 0xFF]++;
+      }
+      for (; oi < count10; oi++) {
+        histo[1][dst[start1 + oi] & 0xFF]++;
+        histo[2][dst[start2 + oi] & 0xFF]++;
+      }
+      sampleCount = count5;
+    }
+
+    for (int b = 0; b < 256; b++)
+      histo[1][b] += histo[2][b];
+
+    final int entropy = Global.computeFirstOrderEntropy1024(sampleCount, histo[1]);
 
     if (entropy * 100 >= ent[0] * 99) {
-      if (this.ctx != null)
+      if ((this.ctx != null) && (dt == Global.DataType.UNDEFINED))
         this.ctx.put("dataType", Global.detectSimpleType(3 * count10, histo[0]));
 
       return false;
@@ -450,31 +594,35 @@ public class FSDCodec implements ByteTransform {
     } else if (bucketed) {
       int tileLength=dist*(1<<15);
       if (coding == DELTA_CODING) {
-        for (int tileStart=0;tileStart<dataLength;tileStart+=tileLength) {
-          int tileEnd=tileStart+Math.min(tileLength,dataLength-tileStart);
-          for (int lane=0;lane<dist;lane++) {
-            int pos=tileStart+lane+((tileStart==0)?dist:0);
-            if (pos>=tileEnd) continue;
-            int acc=dst[dstStart+pos-dist]&0xFF;
-            for (;pos+3*dist<tileEnd;pos+=4*dist) {
-              int v0=src[srcIdx+0]&0xFF;
-              int v1=src[srcIdx+1]&0xFF;
-              int v2=src[srcIdx+2]&0xFF;
-              int v3=src[srcIdx+3]&0xFF;
-              acc=(acc+((v0 >>> 1)^-(v0&1)))&0xFF;
-              dst[dstStart+pos+0*dist]=(byte) acc;
-              acc=(acc+((v1 >>> 1)^-(v1&1)))&0xFF;
-              dst[dstStart+pos+1*dist]=(byte) acc;
-              acc=(acc+((v2 >>> 1)^-(v2&1)))&0xFF;
-              dst[dstStart+pos+2*dist]=(byte) acc;
-              acc=(acc+((v3 >>> 1)^-(v3&1)))&0xFF;
-              dst[dstStart+pos+3*dist]=(byte) acc;
-              srcIdx+=4;
-            }
-            for (;pos<tileEnd;pos+=dist) {
-              int v=src[srcIdx++]&0xFF;
-              acc=(acc+((v >>> 1)^-(v&1)))&0xFF;
-              dst[dstStart+pos]=(byte) acc;
+        if (dist == 8) {
+          srcIdx = inverseBucketedDelta8(src, dst, dstStart, dataLength, srcIdx);
+        } else {
+          for (int tileStart=0;tileStart<dataLength;tileStart+=tileLength) {
+            int tileEnd=tileStart+Math.min(tileLength,dataLength-tileStart);
+            for (int lane=0;lane<dist;lane++) {
+              int pos=tileStart+lane+((tileStart==0)?dist:0);
+              if (pos>=tileEnd) continue;
+              int acc=dst[dstStart+pos-dist]&0xFF;
+              for (;pos+3*dist<tileEnd;pos+=4*dist) {
+                int v0=src[srcIdx+0]&0xFF;
+                int v1=src[srcIdx+1]&0xFF;
+                int v2=src[srcIdx+2]&0xFF;
+                int v3=src[srcIdx+3]&0xFF;
+                acc=(acc+((v0 >>> 1)^-(v0&1)))&0xFF;
+                dst[dstStart+pos+0*dist]=(byte) acc;
+                acc=(acc+((v1 >>> 1)^-(v1&1)))&0xFF;
+                dst[dstStart+pos+1*dist]=(byte) acc;
+                acc=(acc+((v2 >>> 1)^-(v2&1)))&0xFF;
+                dst[dstStart+pos+2*dist]=(byte) acc;
+                acc=(acc+((v3 >>> 1)^-(v3&1)))&0xFF;
+                dst[dstStart+pos+3*dist]=(byte) acc;
+                srcIdx+=4;
+              }
+              for (;pos<tileEnd;pos+=dist) {
+                int v=src[srcIdx++]&0xFF;
+                acc=(acc+((v >>> 1)^-(v&1)))&0xFF;
+                dst[dstStart+pos]=(byte) acc;
+              }
             }
           }
         }
