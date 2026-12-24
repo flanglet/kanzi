@@ -143,6 +143,10 @@ final class TPAQModel {
   private int c8; // last 8 to 4 whole bytes, last is in low 8 bits
   private int bpos; // number of bits in c0 (0-7)
   private int pos;
+  private int lineStart;
+  private int stride;
+  private int repeat;
+  private int recordEnd;
   private int binCount;
   private int matchLen;
   private int matchPos;
@@ -478,6 +482,17 @@ final class TPAQModel {
     this.contextMatchLen = this.matchLen;
     this.buffer[this.pos & this.bufferMask] = (byte) value;
     this.pos++;
+
+    if ((value == '\n') && (this.bsVersion >= 8)) {
+      final int len = this.pos - this.lineStart;
+      this.repeat = (len == this.stride) ? this.repeat + 1 : 0;
+      this.stride = len;
+      this.lineStart = this.pos;
+
+      // Cache the exclusive end of the eligible record once per line.
+      this.recordEnd = ((this.repeat >= 2) && (len >= 8) && (len <= 1024)) ? this.pos + len : 0;
+    }
+
     this.c8 = (this.c8 << 8) | (this.c4 >>> 24);
     this.c4 = (this.c4 << 8) | (value & 0xFF);
     this.hash = (((this.hash * HASH_SEED) << 4) + this.c4) & this.hashMask;
@@ -583,6 +598,17 @@ final class TPAQModel {
             ((this.c8 & MASK_80808080) == 0) ? this.c8 & MASK_4F4FFFFF : this.c8 & MASK_80808080;
         this.ctx6 = (this.useLogicalShift == true)
             ? hashLogical(h1 << 2, h2 >>> 2) : hash(h1 << 2, h2 >> 2);
+      }
+
+      // In fixed-width records, the byte above often predicts the next byte.
+      // Require three equal-length lines before using a column-specific
+      // context and mixer to avoid accidental matches in ordinary text.
+      if (Integer.compareUnsigned(this.pos, this.recordEnd) < 0) {
+        final int col = this.pos - this.lineStart;
+        final int above = this.buffer[(this.pos - this.stride) & this.bufferMask] & 0xFF;
+        this.ctx5 = createContext(5, col * 0x9E3779B1 ^ (above << 16) ^ (this.c4 & 0xFFFF));
+        final int idx = ((col * 257 + (this.c4 & 0xFF)) << 1) & this.mixersMask;
+        this.mixer = this.mixers[idx + ((this.contextMatchLen != 0) ? 1 : 0)];
       }
     } else {
       // Mostly binary
