@@ -671,9 +671,6 @@ public final class TextCodec implements ByteTransform {
         return false;
       }
 
-      if (this.ctx != null)
-        this.ctx.put("dataType", Global.DataType.TEXT);
-
       this.reset(count);
       final int dstEnd = output.index + this.getMaxEncodedLength(count);
       final int dstEnd4 = dstEnd - 4;
@@ -796,7 +793,13 @@ public final class TextCodec implements ByteTransform {
         res &= (srcIdx == srcEnd);
       }
 
+      // Require at least 20% reduction so marginal transforms do not hurt downstream stages.
+      res &= ((dstIdx - output.index) < count - (count / 5));
+
       if (res == true) {
+        if (this.ctx != null)
+          this.ctx.put("dataType", Global.DataType.TEXT);
+
         output.index = dstIdx;
         input.index = srcIdx;
       }
@@ -1296,9 +1299,6 @@ public final class TextCodec implements ByteTransform {
         return false;
       }
 
-      if (this.ctx != null)
-        this.ctx.put("dataType", Global.DataType.TEXT);
-
       this.reset(count);
       final int dstEnd = output.index + this.getMaxEncodedLength(count);
       final int dstEnd3 = dstEnd - 3;
@@ -1450,7 +1450,13 @@ public final class TextCodec implements ByteTransform {
         res &= (srcIdx == srcEnd);
       }
 
+      // Require at least 20% reduction so marginal transforms do not hurt downstream stages.
+      res &= ((dstIdx - output.index) < count - (count / 5));
+
       if (res == true) {
+        if (this.ctx != null)
+          this.ctx.put("dataType", Global.DataType.TEXT);
+
         output.index = dstIdx;
         input.index = srcIdx;
       }

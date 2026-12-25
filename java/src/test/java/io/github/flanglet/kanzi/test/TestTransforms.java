@@ -711,7 +711,8 @@ public class TestTransforms {
     {
       StringBuilder sb = new StringBuilder(1024 * 256);
 
-      for (int pass = 0; pass < 2; pass++) {
+      // Repeat passes so the encoded output clears TextCodec's 80% ratio gate.
+      for (int pass = 0; pass < 4; pass++) {
         for (int w = 0; w < 18000; w++) {
           int n = w;
           for (int k = 0; k < 5; k++) {
@@ -775,12 +776,13 @@ public class TestTransforms {
       StringBuilder sb = new StringBuilder(1024 * 256);
       final char[] escChars = {0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F};
 
-      for (int pass = 0; pass < 2; pass++) {
+      // Repeat 6-letter words so the encoded output clears TextCodec1's 80% ratio gate.
+      for (int pass = 0; pass < 4; pass++) {
         for (int w = 0; w < 22000; w++) {
           int n = w;
-          for (int k = 0; k < 5; k++) {
+          for (int k = 0; k < 6; k++) {
             char c = (char) ('a' + (n % 26));
-            if ((k == 0) && (pass == 1) && ((w & 1) != 0))
+            if ((k == 0) && ((pass & 1) != 0) && ((w & 1) != 0))
               c = (char) (c - ('a' - 'A'));
             sb.append(c);
             n /= 26;
