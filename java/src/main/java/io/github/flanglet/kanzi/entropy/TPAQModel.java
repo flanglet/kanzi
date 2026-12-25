@@ -209,7 +209,7 @@ final class TPAQModel {
     this.extra = extra;
     this.minBypassLength = (ctx == null) ? 6 : (Integer) ctx.getOrDefault("tpaqBypassMinLength", 6);
     this.minBypassProbability =
-        (ctx == null) ? 3900 : (Integer) ctx.getOrDefault("tpaqBypassMinProbability", 3900);
+        (ctx == null) ? 4000 : (Integer) ctx.getOrDefault("tpaqBypassMinProbability", 4000);
     int statesSize = 1 << 28;
     int mixersSize = 1 << 12;
     int hashSize = HASH_SIZE;
