@@ -459,19 +459,17 @@ final class TPAQModel {
         p = this.useDeadband
             ? this.sse1.getLogit(bit, this.mlogit, sse1Ctx)
             : this.sse1.get(bit, p, sse1Ctx);
+      } else if ((this.bsVersion >= 8) || (this.binCount >= (this.pos >> 2))) {
+        final int pSse = this.useDeadband
+            ? this.sse0.getLogit(bit, this.mlogit, c)
+            : this.sse0.get(bit, p, c);
+        p = (3 * pSse + p) >> 2;
+        p = (3 * this.sse1.get(bit, p, sse1Ctx) + p) >> 2;
       } else {
-        if (this.binCount >= (this.pos >> 2)) {
-          final int pSse = this.useDeadband
-              ? this.sse0.getLogit(bit, this.mlogit, c)
-              : this.sse0.get(bit, p, c);
-          p = (3 * pSse + p) >> 2;
-          p = (3 * this.sse1.get(bit, p, sse1Ctx) + p) >> 2;
-        } else {
-          final int pSse = this.useDeadband
-              ? this.sse1.getLogit(bit, this.mlogit, sse1Ctx)
-              : this.sse1.get(bit, p, sse1Ctx);
-          p = (3 * pSse + p) >> 2;
-        }
+        final int pSse = this.useDeadband
+            ? this.sse1.getLogit(bit, this.mlogit, sse1Ctx)
+            : this.sse1.get(bit, p, sse1Ctx);
+        p = (3 * pSse + p) >> 2;
       }
     }
 
@@ -599,17 +597,6 @@ final class TPAQModel {
         this.ctx6 = (this.useLogicalShift == true)
             ? hashLogical(h1 << 2, h2 >>> 2) : hash(h1 << 2, h2 >> 2);
       }
-
-      // In fixed-width records, the byte above often predicts the next byte.
-      // Require three equal-length lines before using a column-specific
-      // context and mixer to avoid accidental matches in ordinary text.
-      if (Integer.compareUnsigned(this.pos, this.recordEnd) < 0) {
-        final int col = this.pos - this.lineStart;
-        final int above = this.buffer[(this.pos - this.stride) & this.bufferMask] & 0xFF;
-        this.ctx5 = createContext(5, col * 0x9E3779B1 ^ (above << 16) ^ (this.c4 & 0xFFFF));
-        final int idx = ((col * 257 + (this.c4 & 0xFF)) << 1) & this.mixersMask;
-        this.mixer = this.mixers[idx + ((this.contextMatchLen != 0) ? 1 : 0)];
-      }
     } else {
       // Mostly binary
       this.ctx4 = createContext(HASH_SEED + this.contextMatchLen, this.c4 ^ (this.c4 & 0x000FFFFF));
@@ -619,6 +606,19 @@ final class TPAQModel {
         this.ctx6 = (this.useLogicalShift == true)
             ? hashLogical(this.c4 & MASK_FFFF0000, this.c8 >>> 16)
             : hash(this.c4 & MASK_FFFF0000, this.c8 >> 16);
+    }
+
+    // In fixed-width records, the byte above often predicts the next byte.
+    // Require three equal-length lines before using a column-specific
+    // context and mixer to avoid accidental matches in ordinary text.
+    if ((this.extra || (this.binCount < (this.pos >> 2))) && (Integer.compareUnsigned(this.pos, this.recordEnd) < 0)) {
+      final int col = this.pos - this.lineStart;
+      final int above = this.buffer[(this.pos - this.stride) & this.bufferMask] & 0xFF;
+      if (this.extra && (this.bsVersion >= 8))
+        this.ctx4 = createContext(HASH_SEED + this.contextMatchLen, this.c4 ^ (this.c4 & 0x000FFFFF));
+      this.ctx5 = createContext(5, col * 0x9E3779B1 ^ (above << 16) ^ (this.c4 & 0xFFFF));
+      final int idx = ((col * 257 + (this.c4 & 0xFF)) << 1) & this.mixersMask;
+      this.mixer = this.mixers[idx + ((this.contextMatchLen != 0) ? 1 : 0)];
     }
 
     this.computePrediction(false, this.pendingSseBit);
