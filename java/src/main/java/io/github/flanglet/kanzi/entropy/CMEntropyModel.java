@@ -43,7 +43,7 @@ final class CMEntropyModel {
     this.bsVersion = ver;
     final int offset = (ver >= 8) ? 2048 : 0;
     final int last = (ver >= 7) ? 65535 : 65536;
-    final int sseCount = (ver >= 8) ? 1024 : 512;
+    final int sseCount = (ver >= 8) ? 1536 : 512;
 
     this.counter1 = new int[256][257];
     this.counter2 = new int[sseCount][17];

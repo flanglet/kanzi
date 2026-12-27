@@ -253,15 +253,17 @@ public final class CMEntropyDecoder implements EntropyDecoder {
           | ((inBuf[4] & 0xFFL) << 16) | ((inBuf[5] & 0xFFL) << 8) | (inBuf[6] & 0xFFL);
 
       for (int i = startChunk; i < endChunk; i++) {
-        final int c1ZeroRun = runMask | ((c1 == 0) ? 0x200 : 0);
+        final int c1WithSentinel = 0x100 | c1;
         int ctx = 1;
 
-        for (int b = 0; b < 8; b++) {
+        for (int bp = 7; bp >= 0; bp--) {
           final int[] pc1 = counter1[ctx];
           final int a = pc1[256];
           final int bVal = pc1[c1];
           final int p = (13 * (a + bVal) + 6 * pc1[c2]) >> 5;
-          final int[] pc2 = counter2[ctx | c1ZeroRun];
+          final int shifted = c1WithSentinel >>> bp;
+          final int c1Match = ((shifted >>> 1) == ctx) ? (0x200 << (shifted & 1)) : 0;
+          final int[] pc2 = counter2[ctx | runMask | c1Match];
           final int idx = p >>> 12;
           final int c20 = pc2[idx];
           final int c21 = pc2[idx + 1];

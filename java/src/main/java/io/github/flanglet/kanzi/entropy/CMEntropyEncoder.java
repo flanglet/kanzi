@@ -110,7 +110,7 @@ public final class CMEntropyEncoder implements EntropyEncoder {
 
       for (int i = startChunk; i < endChunk; i++) {
         final int v = block[i] & 0xFF;
-        final int c1ZeroRun = runMask | ((c1 == 0) ? 0x200 : 0);
+        final int c1WithSentinel = 0x100 | c1;
 
         for (int bp = 7; bp >= 0; bp--) {
           final int ctx = (v + 256) >>> (bp + 1);
@@ -118,7 +118,16 @@ public final class CMEntropyEncoder implements EntropyEncoder {
           final int a = pc1[256];
           final int b = pc1[c1];
           final int p = (13 * (a + b) + 6 * pc1[c2]) >> 5;
-          final int[] pc2 = counter2[ctx | c1ZeroRun];
+          // Track whether the bits of the current byte seen so far still match the previous
+          // byte c1, and if so, whether c1's next bit is 0 or 1. This lets SSE predict byte
+          // repeats directly and stop predicting a repeat as soon as any bit differs from c1:
+          // - shifted: shifts (0x100 | c1) right to the current bit position so (shifted >>> 1)
+          //   matches ctx when all prior bits equal c1, and (shifted & 1) is c1's current bit.
+          // - c1Match: selects the SSE bank (0 = already differed from c1, 0x200 = matches c1
+          //   so far and c1's bit is 0, 0x400 = matches c1 so far and c1's bit is 1).
+          final int shifted = c1WithSentinel >>> bp;
+          final int c1Match = ((shifted >>> 1) == ctx) ? (0x200 << (shifted & 1)) : 0;
+          final int[] pc2 = counter2[ctx | runMask | c1Match];
           final int idx = p >>> 12;
           final int c20 = pc2[idx];
           final int c21 = pc2[idx + 1];
