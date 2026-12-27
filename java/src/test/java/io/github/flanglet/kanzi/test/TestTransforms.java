@@ -711,8 +711,8 @@ public class TestTransforms {
     {
       StringBuilder sb = new StringBuilder(1024 * 256);
 
-      // Repeat passes so the encoded output clears TextCodec's 80% ratio gate.
-      for (int pass = 0; pass < 4; pass++) {
+      // Repeat enough times for both versions to clear the 6.25% reduction threshold.
+      for (int pass = 0; pass < 2; pass++) {
         for (int w = 0; w < 18000; w++) {
           int n = w;
           for (int k = 0; k < 5; k++) {
@@ -776,8 +776,8 @@ public class TestTransforms {
       StringBuilder sb = new StringBuilder(1024 * 256);
       final char[] escChars = {0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F};
 
-      // Repeat 6-letter words so the encoded output clears TextCodec1's 80% ratio gate.
-      for (int pass = 0; pass < 4; pass++) {
+      // Repeat 6-letter words so the encoded output clears TextCodec1's 6.25% reduction threshold.
+      for (int pass = 0; pass < 3; pass++) {
         for (int w = 0; w < 22000; w++) {
           int n = w;
           for (int k = 0; k < 6; k++) {
@@ -815,6 +815,26 @@ public class TestTransforms {
         Assertions.assertTrue(codec.inverse(enc, rev), "TextCodec1 v" + ver + " large-vocabulary inverse failed");
         Assertions.assertEquals(len, rev.index);
         Assertions.assertArrayEquals(src, dec);
+      }
+
+      // A single pass of unique words has < 6.25% reduction and must be rejected cleanly.
+      final int onePassLen = len / 3;
+
+      for (int encType = 1; encType <= 2; encType++) {
+        Map<String, Object> ctx = new HashMap<>();
+        ctx.put("textcodec", encType);
+        ctx.put("bsVersion", 8);
+        ctx.put("blockSize", onePassLen);
+        TextCodec codec = new TextCodec(ctx);
+        byte[] out = new byte[codec.getMaxEncodedLength(onePassLen)];
+        SliceByteArray in = new SliceByteArray(src, onePassLen, 0);
+        SliceByteArray dst = new SliceByteArray(out, out.length, 0);
+
+        Assertions.assertFalse(codec.forward(in, dst),
+            "TextCodec" + encType + " should reject block with < 6.25% reduction");
+        Assertions.assertEquals(0, in.index);
+        Assertions.assertEquals(0, dst.index);
+        Assertions.assertFalse(ctx.containsKey("dataType"));
       }
     }
   }

@@ -793,8 +793,8 @@ public final class TextCodec implements ByteTransform {
         res &= (srcIdx == srcEnd);
       }
 
-      // Require at least 20% reduction so marginal transforms do not hurt downstream stages.
-      res &= ((dstIdx - output.index) < count - (count / 5));
+      // Require at least 6.25% reduction so marginal transforms do not hurt downstream stages.
+      res &= ((dstIdx - output.index) < count - (count >> 4));
 
       if (res == true) {
         if (this.ctx != null)
@@ -1450,8 +1450,8 @@ public final class TextCodec implements ByteTransform {
         res &= (srcIdx == srcEnd);
       }
 
-      // Require at least 20% reduction so marginal transforms do not hurt downstream stages.
-      res &= ((dstIdx - output.index) < count - (count / 5));
+      // Require at least 6.25% reduction so marginal transforms do not hurt downstream stages.
+      res &= ((dstIdx - output.index) < count - (count >> 4));
 
       if (res == true) {
         if (this.ctx != null)
