@@ -1025,6 +1025,118 @@ public class TestTransforms {
     Assertions.assertEquals(0, truncExtOutArr.index);
   }
 
+  @Test
+  void testRLTHeader() {
+    // Code 1 always means four bytes and is invalid for a minimum of five.
+    for (int version = 7; version <= 9; version++) {
+      Map<String, Object> ctx = new HashMap<>();
+      ctx.put("bsVersion", version);
+      RLT codec = new RLT(ctx);
+
+      for (int n = 3; n <= 6; n++) {
+        byte[] encoded = new byte[] {0, (byte) n, 65, 0, 1};
+        byte[] decoded = new byte[8];
+        final int start = (version < 8) ? 1 : 0;
+        encoded[start] = 0;
+        SliceByteArray input = new SliceByteArray(encoded, 5 - start, start);
+        SliceByteArray output = new SliceByteArray(decoded, 8, 0);
+        final boolean valid = (version < 8) || (n == 4);
+
+        Assertions.assertEquals(valid, codec.inverse(input, output));
+
+        if (valid) {
+          Assertions.assertEquals(4, output.index);
+          Assertions.assertArrayEquals("AAAA".getBytes(StandardCharsets.US_ASCII),
+              Arrays.copyOf(decoded, 4));
+        }
+      }
+    }
+
+    // Exercise four-byte runs in both the main loop and the tail.
+    String[] names = new String[] {"", "NONE", "HUFFMAN", "tpaq", "TPAQX"};
+
+    for (int i = 0; i < names.length; i++) {
+      Map<String, Object> config = new HashMap<>();
+      config.put("entropy", names[i]);
+      RLT encoder = new RLT(config);
+      RLT standalone = new RLT();
+      RLT codec = (i == 0) ? standalone : encoder;
+      byte[] data = new byte[32];
+      byte[] buf = new byte[64];
+      byte[] result = new byte[32];
+      Arrays.fill(data, (byte) 0xFE);
+      Arrays.fill(data, 4, 28, (byte) 0xFD);
+      SliceByteArray in = new SliceByteArray(data, 32, 0);
+      SliceByteArray out = new SliceByteArray(buf, 64, 0);
+      final int minimum = (i < 3) ? 4 : 5;
+
+      Assertions.assertTrue(codec.forward(in, out));
+      Assertions.assertEquals((byte) minimum, buf[1]);
+      Assertions.assertEquals((minimum == 4) ? 11 : 13, out.index);
+
+      SliceByteArray encoded = new SliceByteArray(buf, out.index, 0);
+      SliceByteArray decoded = new SliceByteArray(result, 32, 0);
+      Assertions.assertTrue(standalone.inverse(encoded, decoded));
+      Assertions.assertEquals(32, decoded.index);
+      Assertions.assertArrayEquals(data, result);
+    }
+
+    // Non-skewed binary blocks (binBytes >= 12.5%, maxFreq < 50%) should select minRun = 4 even for TPAQ.
+    {
+      Map<String, Object> binCfg = new HashMap<>();
+      binCfg.put("entropy", "TPAQ");
+      RLT binEncoder = new RLT(binCfg);
+      RLT standalone = new RLT();
+      byte[] binData = new byte[32];
+      byte[] binBuf = new byte[64];
+      byte[] binOut = new byte[32];
+
+      for (int k = 0; k < 8; k++)
+        Arrays.fill(binData, 4 * k, 4 * k + 4, (byte) (0x80 + k));
+
+      SliceByteArray in = new SliceByteArray(binData, 32, 0);
+      SliceByteArray out = new SliceByteArray(binBuf, 64, 0);
+      Assertions.assertTrue(binEncoder.forward(in, out));
+      Assertions.assertEquals((byte) 4, binBuf[1]);
+      Assertions.assertEquals(26, out.index);
+
+      SliceByteArray encoded = new SliceByteArray(binBuf, out.index, 0);
+      SliceByteArray decoded = new SliceByteArray(binOut, 32, 0);
+      Assertions.assertTrue(standalone.inverse(encoded, decoded));
+      Assertions.assertEquals(32, decoded.index);
+      Assertions.assertArrayEquals(binData, binOut);
+    }
+
+    // Even a legacy context must emit the current format.
+    Map<String, Object> ctx = new HashMap<>();
+    ctx.put("bsVersion", 7);
+    ctx.put("entropy", "TPAQX");
+    RLT codec = new RLT(ctx);
+    byte[] src = new byte[32];
+    byte[] dst = new byte[64];
+    Arrays.fill(src, (byte) 0xFE);
+    SliceByteArray input = new SliceByteArray(src, 32, 0);
+    SliceByteArray output = new SliceByteArray(dst, 64, 0);
+
+    Assertions.assertTrue(codec.forward(input, output));
+    Assertions.assertEquals(5, output.index);
+    Assertions.assertEquals((byte) 5, dst[1]);
+    Assertions.assertEquals((byte) 29, dst[4]);
+
+    RLT current = new RLT();
+    dst[4] = 2;
+    SliceByteArray encoded = new SliceByteArray(dst, 5, 0);
+    SliceByteArray restored = new SliceByteArray(src, 32, 0);
+    Assertions.assertTrue(current.inverse(encoded, restored));
+    Assertions.assertEquals(5, restored.index);
+
+    for (int size = 1; size <= 2; size++) {
+      SliceByteArray truncated = new SliceByteArray(dst, size, 0);
+      SliceByteArray decoded = new SliceByteArray(src, 32, 0);
+      Assertions.assertFalse(current.inverse(truncated, decoded));
+    }
+  }
+
 
   public static void testSpeed(String name) {
     // Test speed

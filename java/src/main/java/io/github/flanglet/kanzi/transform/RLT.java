@@ -90,7 +90,7 @@ public class RLT implements ByteTransform {
     final byte[] src = input.array;
     final byte[] dst = output.array;
     Global.DataType dt = Global.DataType.UNDEFINED;
-    int minRun = RUN_THRESHOLD + 2; // 5 by default; 4 for TPAQX
+    boolean isTPAQ = false;
 
     if (this.ctx != null) {
       dt = (Global.DataType) this.ctx.getOrDefault("dataType", Global.DataType.UNDEFINED);
@@ -100,9 +100,7 @@ public class RLT implements ByteTransform {
         return false;
 
       final String entropyType = ((String) this.ctx.getOrDefault("entropy", ""));
-
-      if (entropyType.equalsIgnoreCase("TPAQX"))
-        minRun = RUN_THRESHOLD + 1;
+      isTPAQ = entropyType.equalsIgnoreCase("TPAQ") || entropyType.equalsIgnoreCase("TPAQX");
     }
 
     int srcIdx = input.index;
@@ -127,6 +125,26 @@ public class RLT implements ByteTransform {
         return false;
     }
 
+    int minRun = 4;
+
+    if (isTPAQ == true) {
+      int binBytes = 0;
+      int maxFreq = 0;
+
+      for (int i = 0; i < 256; i++) {
+        if (this.freqs[i] > maxFreq)
+          maxFreq = this.freqs[i];
+
+        if (i >= 128)
+          binBytes += this.freqs[i];
+      }
+
+      // Keep 4-byte runs as literals for TPAQ on text/structured data (binBytes < 12.5%)
+      // and on heavily skewed blocks (maxFreq >= 50%); encode them on binaries.
+      if ((binBytes < (count >>> 3)) || (maxFreq >= (count >>> 1)))
+        minRun = 5;
+    }
+
     int minIdx = 0;
 
     if (this.freqs[minIdx] > 0) {
@@ -144,6 +162,7 @@ public class RLT implements ByteTransform {
     final boolean hasEscape = this.freqs[minIdx] > 0;
     boolean res = true;
     dst[dstIdx++] = escape;
+    dst[dstIdx++] = (byte) minRun;
 
     final long MASK_01_6 = (0x00000101L << 32) | 0x01010101L;
     final long MASK_80_6 = (0x00008080L << 32) | 0x80808080L;
@@ -407,14 +426,32 @@ public class RLT implements ByteTransform {
       return false;
 
     final int count = input.length;
+    if (count == 0)
+      return true;
+
     int srcIdx = input.index;
     int dstIdx = output.index;
     final byte[] src = input.array;
     final byte[] dst = output.array;
     final int srcEnd = srcIdx + count;
-    final int dstEnd = dst.length;
+    final int dstEnd = output.length;
     boolean res = true;
     byte escape = src[srcIdx++];
+
+    // Older streams have no minimum field and allow runs of four.
+    final int bsVersion =
+        (this.ctx == null) ? 8 : (Integer) this.ctx.getOrDefault("bsVersion", 8);
+    int minRun = 4;
+
+    if (bsVersion >= 8) {
+      if (srcIdx >= srcEnd)
+        return false;
+
+      minRun = src[srcIdx++] & 0xFF;
+
+      if ((minRun != 4) && (minRun != 5))
+        return false;
+    }
 
     if (srcIdx >= srcEnd)
       return false;
@@ -429,6 +466,9 @@ public class RLT implements ByteTransform {
       if (src[srcIdx] != 0)
         return false;
 
+      if (dstIdx >= dstEnd)
+        return false;
+
       dst[dstIdx++] = escape;
       srcIdx++;
     }
@@ -437,8 +477,10 @@ public class RLT implements ByteTransform {
     while (srcIdx < srcEnd) {
       if (src[srcIdx] != escape) {
         // Literal
-        if (dstIdx >= dstEnd)
+        if (dstIdx >= dstEnd) {
+          res = false;
           break;
+        }
 
         dst[dstIdx++] = src[srcIdx++];
         continue;
@@ -451,13 +493,14 @@ public class RLT implements ByteTransform {
         break;
       }
 
-      final byte val = dst[dstIdx - 1];
       int run = src[srcIdx++] & 0xFF;
 
       if (run == 0) {
         // Just an escape literal, not a run
-        if (dstIdx >= dstEnd)
+        if (dstIdx >= dstEnd) {
+          res = false;
           break;
+        }
 
         dst[dstIdx++] = escape;
         continue;
@@ -485,10 +528,17 @@ public class RLT implements ByteTransform {
 
       run += (RUN_THRESHOLD - 1);
 
-      if ((dstIdx + run > dstEnd) || (run > MAX_RUN)) {
+      if ((run < minRun - 1) || (run > dstEnd - dstIdx) || (run > MAX_RUN)) {
         res = false;
         break;
       }
+
+      if (dstIdx == output.index) {
+        res = false;
+        break;
+      }
+
+      final byte val = dst[dstIdx - 1];
 
       // Emit 'run' times the previous byte
       while (run >= 4) {
