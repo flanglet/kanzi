@@ -426,9 +426,6 @@ public class RLT implements ByteTransform {
       return false;
 
     final int count = input.length;
-    if (count == 0)
-      return true;
-
     int srcIdx = input.index;
     int dstIdx = output.index;
     final byte[] src = input.array;
@@ -439,8 +436,7 @@ public class RLT implements ByteTransform {
     byte escape = src[srcIdx++];
 
     // Older streams have no minimum field and allow runs of four.
-    final int bsVersion =
-        (this.ctx == null) ? 8 : (Integer) this.ctx.getOrDefault("bsVersion", 8);
+    final int bsVersion = (this.ctx == null) ? 8 : (Integer) this.ctx.getOrDefault("bsVersion", 8);
     int minRun = 4;
 
     if (bsVersion >= 8) {
