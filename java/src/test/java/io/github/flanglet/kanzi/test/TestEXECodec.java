@@ -77,23 +77,21 @@ public class TestEXECodec {
   }
 
   private static void fillX86Code(byte[] data, int codeStart, int codeLen) {
+    final int target = codeStart + codeLen;
+
     for (int i = codeStart; i + 5 <= codeStart + codeLen; i += 5) {
       data[i] = (byte) 0xE8;
-      data[i + 1] = 0;
-      data[i + 2] = 0;
-      data[i + 3] = 0;
-      data[i + 4] = 0;
+      writeInt32LE(data, i + 1, target - i);
     }
   }
 
   private static void fillX86ExpandedCode(byte[] data, int codeStart, int codeLen) {
+    final int target = codeStart + codeLen;
+
     for (int i = codeStart; i + 8 <= codeStart + codeLen; i += 8) {
       boolean escaped = ((i - codeStart) >> 3) < 24;
       data[i] = (byte) 0xE8;
-      data[i + 1] = 0;
-      data[i + 2] = 0;
-      data[i + 3] = 0;
-      data[i + 4] = 0;
+      writeInt32LE(data, i + 1, target - i);
       data[i + 5] = escaped ? (byte) 0x9B : (byte) 0x90;
       data[i + 6] = (byte) 0x90;
       data[i + 7] = (byte) 0x90;
