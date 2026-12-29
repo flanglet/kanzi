@@ -289,6 +289,17 @@ public class Global {
     if (withTotal == true)
       freqs[256] = length;
 
+    accumulateHistogramOrder0(block, start, end, freqs, null);
+  }
+
+  /**
+   * Adds byte counts to freqs without resetting it. Pass a reusable 4096-char
+   * scratch array for successive chunks, or null for a single call.
+   */
+  public static void accumulateHistogramOrder0(byte[] block, int start, int end, int[] freqs,
+      char[] scratch) {
+    final int length = end - start;
+
     if (length <= 0)
       return;
 
@@ -302,11 +313,11 @@ public class Global {
     // 16 independent 16-bit lanes per symbol (8 KiB flat array) avoid store-to-load
     // forwarding stalls on repeated bytes; 512 KiB stripes keep counts <= 32767.
     final int stripe = 524272;
-    final char[] f = new char[256 * 16];
+    final char[] f = (scratch == null) ? new char[256 * 16] : scratch;
     int p = start;
 
     while (p + 16 <= end) {
-      if (p > start)
+      if ((scratch != null) || (p > start))
         java.util.Arrays.fill(f, (char) 0);
 
       final int rem = end - p;

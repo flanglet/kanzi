@@ -116,9 +116,26 @@ public class AliasCodec implements ByteTransform {
     final byte[] src = input.array;
     final byte[] dst = output.array;
 
-    // Find missing 1-byte symbols
-    int[] freqs0 = new int[256];
-    Global.computeHistogramOrder0(src, srcIdx, srcIdx + count, freqs0, false);
+    // Accumulate the histogram in 64 KiB chunks. PACK needs at least 16 unused
+    // symbols, so once 241 distinct bytes appear, no suffix can make PACK viable.
+    final int chunkSize = 1 << 16;
+    final int[] freqs0 = new int[256];
+    final char[] scratch = (count > chunkSize) ? new char[256 * 16] : null;
+    int pos = srcIdx;
+
+    while (srcIdx + count - pos > chunkSize) {
+      Global.accumulateHistogramOrder0(src, pos, pos + chunkSize, freqs0, scratch);
+      pos += chunkSize;
+      int distinct = 0;
+
+      for (int freq : freqs0)
+        distinct += (freq != 0) ? 1 : 0;
+
+      if (distinct > 240)
+        return false;
+    }
+
+    Global.accumulateHistogramOrder0(src, pos, srcIdx + count, freqs0, scratch);
     int n0 = 0;
     int[] absent = new int[256];
     int[] present = new int[256];
