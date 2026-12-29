@@ -103,7 +103,9 @@ public class AliasCodec implements ByteTransform {
       if ((dt == Global.DataType.MULTIMEDIA) || (dt == Global.DataType.UTF8))
         return false;
 
-      if ((dt == Global.DataType.EXE) || (dt == Global.DataType.BIN))
+      // Preserve the column streams produced by REC for the following LZ stage.
+      if ((dt == Global.DataType.EXE) || (dt == Global.DataType.BIN)
+          || (dt == Global.DataType.RECORD))
         return false;
 
       if ((this.onlyDNA == true) && (dt != Global.DataType.UNDEFINED)

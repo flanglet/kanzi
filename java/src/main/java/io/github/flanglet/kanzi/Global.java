@@ -77,7 +77,11 @@ public class Global {
     /**
      * Represents data with a small alphabet (e.g., few unique byte values).
      */
-    SMALL_ALPHABET
+    SMALL_ALPHABET,
+    /**
+     * Represents record-oriented columnar data.
+     */
+    RECORD
   }
 
   /**
