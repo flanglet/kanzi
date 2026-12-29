@@ -180,6 +180,12 @@ public class EXECodec implements ByteTransform {
       dstIdx += (this.codeStart - input.index);
     }
 
+    // Estimate distinct offsets and targets with the same 16-bit hash.
+    // Relocated copies of code can share offsets but have different targets.
+    final int hash = 0x9E3779B1;
+    final int[] relative = new int[1 << 11];
+    final int[] absolute = new int[1 << 11];
+
     while ((srcIdx < this.codeEnd) && (dstIdx < dstEnd)) {
       if ((this.codeEnd - srcIdx >= 8) && (dstEnd - dstIdx >= 8) && !exeHasSpecial(LittleEndian.readLong64(src, srcIdx))) {
         System.arraycopy(src, srcIdx, dst, dstIdx, 8);
@@ -240,6 +246,10 @@ public class EXECodec implements ByteTransform {
 
       // Absolute target address = srcIdx + 5 + offset. Let us ignore the +5
       final int addr = srcIdx + ((sgn == 0) ? offset : -(-offset & X86_ADDR_MASK));
+      final int h1 = (offset * hash) >>> 16;
+      final int h2 = (addr * hash) >>> 16;
+      relative[h1 >>> 5] |= 1 << (h1 & 31);
+      absolute[h2 >>> 5] |= 1 << (h2 & 31);
       dst[dstIdx++] = src[srcIdx++];
       BigEndian.writeInt32(dst, dstIdx, addr ^ MASK_ADDRESS);
       srcIdx += 4;
@@ -263,6 +273,19 @@ public class EXECodec implements ByteTransform {
 
     // Cap expansion due to false positives
     if (dstIdx > count + (count / 50))
+      return false;
+
+    // Reject conversions that make addresses less repetitive. Ignore small
+    // occupancy differences, especially when both bitmaps are nearly full.
+    int relativeCount = 0;
+    int absoluteCount = 0;
+
+    for (int i = 0; i < relative.length; i++) {
+      relativeCount += Integer.bitCount(relative[i]);
+      absoluteCount += Integer.bitCount(absolute[i]);
+    }
+
+    if (absoluteCount > relativeCount + 256)
       return false;
 
     input.index = end;
