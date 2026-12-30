@@ -33,6 +33,9 @@ final class LZPXCodec implements ByteTransform {
   private static final int MIN_MATCH = 2;
   private static final int MIN_ABSENT_CODES = 16;
 
+  // Keep the high nibbles of the two older bytes and both recent bytes.
+  private static final int NUMERIC_MASK = 0xFFFFF0F0;
+
   private int[] hashes;
   private long[] hashes64;
   private int hashStride;
@@ -54,8 +57,64 @@ final class LZPXCodec implements ByteTransform {
     return Math.max(0, srcLength);
   }
 
-  // The block header stores minMatch-2 in its low 6 bits; its high bit selects
-  // stride 8. Each chunk starts with a 256-bit literal bitmap (least significant bit first).
+  // Sample adjacent lines to decide whether to mask the hash context.
+  // Prefer masking when digits account for most changes and exact repeats are rare.
+  private static boolean maskNumericLog(byte[] data, int offset, int size) {
+    // Center one window in each sixteenth of the block (64 KiB total at most).
+    final int width = Math.min(4096, size / 16);
+    if (width < 256)
+      return false;
+
+    int changes = 0, numeric = 0;
+    int pairs = 0, duplicates = 0, digits = 0, printable = 0;
+
+    for (int i = 0; i < 16; i++) {
+      final int start = offset + (int) (((2L * i + 1) * size / 16 - width) / 2);
+      int prev = -1, line = -1;
+
+      for (int j = start; j < start + width; j++) {
+        final int c = data[j] & 0xFF;
+        if (c >= '0' && c <= '9')
+          digits++;
+        if ((c >= 32 && c <= 126) || c == '\t' || c == '\n' || c == '\r')
+          printable++;
+        if (c != '\n')
+          continue;
+
+        // Only compare complete, adjacent nonempty lines within this window.
+        if (prev >= 0 && line > prev + 1 && j > line) {
+          pairs++;
+          if (line - prev - 1 == j - line) {
+            final int before = changes;
+            for (int k = 0; k < j - line; k++) {
+              final byte a = data[prev + k];
+              final byte b = data[line + k];
+              if (a == b)
+                continue;
+
+              changes++;
+              if (a >= '0' && a <= '9' && b >= '0' && b <= '9')
+                numeric++;
+            }
+
+            if (changes == before)
+              duplicates++;
+          }
+        }
+
+        prev = line;
+        line = j + 1;
+      }
+    }
+
+    final int total = width * 16;
+    return printable * 100 >= total * 95 && digits * 5 >= total &&
+        pairs >= 32 && duplicates * 10 < pairs && changes >= 128 && numeric * 5 >= changes * 4;
+  }
+
+  // Header bits 0-3 store minMatch-2 (lengths 2-17). Bits 4-5 are reserved.
+  // Bit 6 selects the numeric mask and bit 7 selects stride 8.
+  // Each chunk starts with a 256-bit literal bitmap (least significant bit first).
   // Absent bytes are split into:
   // - codes[0]: end-of-chunk marker
   // - codes[1..nbCodes-3]: 1-byte short matches [minMatch .. maxShort]
@@ -92,7 +151,10 @@ final class LZPXCodec implements ByteTransform {
     int srcIdx = srcStart;
     int dstIdx = dstStart;
 
-    output[dstIdx++] = (byte) (((MIN_MATCH - 2) & 0x3F) | ((stride == 8) ? 0x80 : 0));
+    final boolean masked = maskNumericLog(input, srcStart, count);
+    final int mask = masked ? NUMERIC_MASK : -1;
+    output[dstIdx++] = (byte) ((masked ? 0x40 : 0) | ((MIN_MATCH - 2) & 0x0F)
+        | ((stride == 8) ? 0x80 : 0));
 
     // Chunks need their own token alphabet: absent byte values encode the
     // end marker, short match lengths, and the extended-length prefix.
@@ -158,7 +220,7 @@ final class LZPXCodec implements ByteTransform {
       // Main loop
       while (srcIdx < end) {
         int length = 0;
-        final int h = hash(Memory.LittleEndian.readInt32(input, srcIdx - 4));
+        final int h = hash(Memory.LittleEndian.readInt32(input, srcIdx - 4) & mask);
         final long entry = hashes[h];
         final int refRel = (int) (entry >>> 16);
         final int tag = (srcIdx + 2 <= srcEnd) ? Memory.LittleEndian.readInt16(input, srcIdx) : 0;
@@ -169,7 +231,7 @@ final class LZPXCodec implements ByteTransform {
           length = findMatch(input, srcIdx, ref, limit);
 
           if ((stride == 8) && (length >= MIN_MATCH) && (srcIdx + length + 1 < end)) {
-            final int h2 = hash(Memory.LittleEndian.readInt32(input, srcIdx - 3));
+            final int h2 = hash(Memory.LittleEndian.readInt32(input, srcIdx - 3) & mask);
             final long entry2 = hashes[h2];
             final int ref2Rel = (int) (entry2 >>> 16);
 
@@ -233,7 +295,7 @@ final class LZPXCodec implements ByteTransform {
           for (int hashPos = srcIdx + stride; hashPos < next; hashPos += stride) {
             final int t =
                 (hashPos + 2 <= srcEnd) ? Memory.LittleEndian.readInt16(input, hashPos) : 0;
-            hashes[hash(Memory.LittleEndian.readInt32(input, hashPos - 4))] =
+            hashes[hash(Memory.LittleEndian.readInt32(input, hashPos - 4) & mask)] =
                 ((long) (hashPos - srcStart) << 16) | (t & 0xFFFFL);
           }
 
@@ -283,11 +345,12 @@ final class LZPXCodec implements ByteTransform {
     int srcIdx = src.index;
     int dstIdx = dstStart;
 
-    // The transform header carries the hash stride and minimum match length.
+    // Older streams have bit 6 clear and use the full four-byte context.
     final int header = input[srcIdx++] & 0xFF;
+    final int mask = ((header & 0x40) != 0) ? NUMERIC_MASK : -1;
     final int stride = ((header & 0x80) != 0) ? 8 : 1;
     this.hashStride = stride;
-    final int minMatch = (header & 0x3F) + 2;
+    final int minMatch = (header & 0x0F) + 2;
 
     // The first four output bytes seed the hash context. Validate them
     // against the first chunk alphabet before entering the chunk loop.
@@ -364,7 +427,7 @@ final class LZPXCodec implements ByteTransform {
             return false;
 
           if (dstIdx - dstStart >= 4)
-            hashes[hash(ctx)] = dstIdx - dstStart;
+            hashes[hash(ctx & mask)] = dstIdx - dstStart;
 
           output[dstIdx++] = val;
           ctx = (ctx >>> 8) | ((val & 0xFF) << 24);
@@ -404,7 +467,7 @@ final class LZPXCodec implements ByteTransform {
           }
         }
 
-        final int h = hash(ctx);
+        final int h = hash(ctx & mask);
         final int refRelative = hashes[h];
         final int ref = dstStart + refRelative;
 
@@ -437,7 +500,7 @@ final class LZPXCodec implements ByteTransform {
         // read from the source ref rather than output to avoid store-to-load stalls.
         if (stride > 1) {
           for (int p = dstIdx + stride; p < next; p += stride)
-            hashes[hash(Memory.LittleEndian.readInt32(output, p - 4))] = p - dstStart;
+            hashes[hash(Memory.LittleEndian.readInt32(output, p - 4) & mask)] = p - dstStart;
 
           if (dist >= length) {
             if (length >= 4)
@@ -456,12 +519,12 @@ final class LZPXCodec implements ByteTransform {
           // feed ctx before overwriting dstIdx + n for n >= 1.
           if (dist >= length) {
             for (int n = 0; n < length; n++) {
-              hashes[hash(ctx)] = dstIdx - dstStart + n;
+              hashes[hash(ctx & mask)] = dstIdx - dstStart + n;
               ctx = (ctx >>> 8) | ((output[ref + n] & 0xFF) << 24);
             }
           } else {
             for (int p = dstIdx + 1; p < next; p++)
-              hashes[hash(Memory.LittleEndian.readInt32(output, p - 4))] = p - dstStart;
+              hashes[hash(Memory.LittleEndian.readInt32(output, p - 4) & mask)] = p - dstStart;
 
             ctx = Memory.LittleEndian.readInt32(output, next - 4);
           }
