@@ -137,6 +137,8 @@ final class TPAQModel {
     return (h >> 1) ^ (h >> 9) ^ (x >>> 2) ^ (y >>> 3) ^ HASH_SEED;
   }
 
+  private static final long FIELD_SEP_MASK = (1L << '\t') | (1L << ' ') | (1L << ',') | (1L << ';');
+
   private int pr; // next predicted value (0-4095)
   private int c0; // bitwise context: last 0-7 bits with a leading 1 (1-255)
   private int c4; // last 4 whole bytes, last is in low 8 bits
@@ -147,6 +149,15 @@ final class TPAQModel {
   private int stride;
   private int repeat;
   private int recordEnd;
+  private int fieldIdx;
+  private int fieldStart;
+  private int fieldOff;
+  private int fieldHits;
+  private final int[] fieldPos = new int[32];   // start position in buffer on the previous line
+  private final int[] fieldLen = new int[32];   // byte length on the previous line
+  private final int[] fieldScore = new int[32]; // vertical alignment confidence (0..255)
+  private int period;
+  private int column;
   private int binCount;
   private int matchLen;
   private int matchPos;
@@ -476,19 +487,160 @@ final class TPAQModel {
     this.pr = p + ((p - 2048) >>> 31);
   }
 
+  // Compare the candidate stride with its neighbor to reject runs and padding.
+  private boolean checkPeriod(int end, int period) {
+    int hits = 0;
+    int adjacent = 0;
+
+    for (int i = end - 1024; i < end; i++) {
+      final byte b = this.buffer[i & this.bufferMask];
+
+      if (b == this.buffer[(i - period) & this.bufferMask])
+        hits++;
+
+      if (b == this.buffer[(i - period - 1) & this.bufferMask])
+        adjacent++;
+    }
+
+    return (hits > 128) && (hits > 4 * adjacent);
+  }
+
+  // Detect a repeating binary record stride (2..128 bytes) by scanning the
+  // last 1 KiB ending at `end`, then confirming on earlier windows.
+  private int detectPeriod(int end) {
+    // Require >= 25% high-bit bytes in this 1 KiB window.
+    int binWin = 0;
+
+    for (int i = end - 1024; i < end; i++) {
+      if ((this.buffer[i & this.bufferMask] & 0x80) != 0)
+        binWin++;
+    }
+
+    if (binWin < 256)
+      return 0;
+
+    int best = 0;
+    int candidate = 0;
+    int total = 0;
+
+    for (int k = 1; k <= 128; k++) {
+      int hits = 0;
+
+      for (int i = end - 1024; i < end; i++) {
+        if (this.buffer[i & this.bufferMask] == this.buffer[(i - k) & this.bufferMask])
+          hits++;
+      }
+
+      total += hits;
+
+      // Prefer the shorter period when a multiple scores within 5%.
+      if (hits > best + best / 20) {
+        best = hits;
+        candidate = k;
+      }
+    }
+
+    // Require > 12.5% matches and a strong peak above mean (4x at 16 KiB, 8x at 128 KiB).
+    final int mult = (end <= 32768) ? 32 : 16;
+
+    if ((candidate < 2) || (best <= 128) || (best * mult <= total))
+      return 0;
+
+    if (end <= 32768)
+      return (this.checkPeriod(end - 8192, candidate) && this.checkPeriod(end, candidate))
+          ? candidate : 0;
+
+    return (this.checkPeriod(end - 32768, candidate)
+        && this.checkPeriod(end - 16384, candidate)
+        && this.checkPeriod(end, candidate)) ? candidate : 0;
+  }
+
+  // For structured files/records, score the finished field against the same
+  // field on the previous line, save its span for the next line, and reset counters.
+  private void advanceField(boolean endOfLine) {
+    if (this.fieldIdx < 32) {
+      final int idx = this.fieldIdx;
+      final boolean aligned = (this.fieldOff > 0) && (this.fieldLen[idx] > 0)
+          && (this.fieldHits * 2 >= this.fieldOff);
+      this.fieldScore[idx] = aligned ? Math.min(255, this.fieldScore[idx] + 16)
+          : Math.max(0, this.fieldScore[idx] - 24);
+      this.fieldPos[idx] = this.fieldStart;
+      this.fieldLen[idx] = Math.min(this.fieldOff, 65535);
+    }
+
+    if (endOfLine) {
+      for (int i = this.fieldIdx + 1; i < 32; i++) {
+        this.fieldLen[i] = 0;
+        this.fieldScore[i] = Math.max(0, this.fieldScore[i] - 24);
+      }
+
+      this.fieldIdx = 0;
+    } else {
+      this.fieldIdx++;
+    }
+
+    this.fieldStart = this.pos;
+    this.fieldOff = 0;
+    this.fieldHits = 0;
+  }
+
   private void advanceByte(int value) {
     this.contextMatchLen = this.matchLen;
     this.buffer[this.pos & this.bufferMask] = (byte) value;
     this.pos++;
 
-    if ((value == '\n') && (this.bsVersion >= 8)) {
-      final int len = this.pos - this.lineStart;
-      this.repeat = (len == this.stride) ? this.repeat + 1 : 0;
-      this.stride = len;
-      this.lineStart = this.pos;
+    // Track active binary period (recheck every 64 KiB) or probe at 16 KiB and 128 KiB.
+    if (this.period != 0) {
+      if (++this.column == this.period)
+        this.column = 0;
 
-      // Cache the exclusive end of the eligible record once per line.
-      this.recordEnd = ((this.repeat >= 2) && (len >= 8) && (len <= 1024)) ? this.pos + len : 0;
+      if (((this.pos & 0xFFFF) == 0) && !this.checkPeriod(this.pos, this.period))
+        this.period = this.column = 0;
+    } else if (((this.pos == 16384) || (this.pos == 131072)) && (this.bsVersion >= 8)
+        && (this.bufferMask >= this.pos - 1)) {
+      this.period = this.detectPeriod(this.pos);
+    }
+
+    // Track fixed-width lines and variable-length delimited fields in structured text records.
+    if (this.bsVersion >= 8) {
+      if (value == '\n') {
+        final int len = this.pos - this.lineStart;
+        this.repeat = (len == this.stride) ? this.repeat + 1 : 0;
+        this.stride = len;
+        this.lineStart = this.pos;
+        this.recordEnd = ((this.repeat >= 2) && (len >= 8) && (len <= 1024)) ? this.pos + len : 0;
+
+        if ((this.period == 0) && (this.binCount < (this.pos >> 2)))
+          this.advanceField(true);
+      } else if ((this.period == 0) && (this.binCount < (this.pos >> 2))) {
+        // Common structured record separators: space, tab, comma, semicolon, pipe.
+        final boolean isSep = (((value & ~63) == 0) && (((FIELD_SEP_MASK >>> value) & 1L) != 0))
+            || (value == '|');
+
+        if (isSep) {
+          if ((value != ' ') || ((this.c4 & 0xFF) != ' '))
+            this.advanceField(false);
+          else
+            this.fieldStart = this.pos;
+        } else if (value != '\r') {
+          // Count bytes matching the previous line at the same (field, offset).
+          if (this.fieldIdx < 32) {
+            final int fPos = this.fieldPos[this.fieldIdx];
+            final int fLen = this.fieldLen[this.fieldIdx];
+
+            if ((this.fieldOff < fLen)
+                && (Integer.compareUnsigned(this.pos - fPos, this.bufferMask) <= 0)) {
+              final int ab = this.buffer[(fPos + this.fieldOff) & this.bufferMask] & 0xFF;
+              final boolean digBoth = (value >= '0') && (value <= '9') && (ab >= '0') && (ab <= '9');
+
+              if ((value == ab) || digBoth)
+                this.fieldHits++;
+            }
+          }
+
+          this.fieldOff++;
+        }
+      }
     }
 
     this.c8 = (this.c8 << 8) | (this.c4 >>> 24);
@@ -569,16 +721,40 @@ final class TPAQModel {
     return bypass;
   }
 
+  private void setBinaryContext6() {
+    this.ctx6 = (this.useLogicalShift == true)
+        ? hashLogical(this.c4 & MASK_FFFF0000, this.c8 >>> 16)
+        : hash(this.c4 & MASK_FFFF0000, this.c8 >> 16);
+  }
+
   private void prepareBytePrediction() {
     this.pendingPrediction = false;
+    this.ctx2 = createContext(2, this.c4 & 0x00FFFFFF);
+    this.ctx3 = createContext(3, this.c4);
+
+    // For periodic binary data, mix by column and use the preceding record.
+    if (this.period != 0) {
+      final int col = this.column;
+      final int above = this.buffer[(this.pos - this.period) & this.bufferMask] & 0xFF;
+      this.mixer = this.mixers[(col << 1) & this.mixersMask];
+      this.ctx0 = col << 8;
+      this.ctx1 = ((col << 8) | (this.c4 & 0xFF)) << 8;
+      this.ctx4 = createContext(4, (col << 8) | above);
+      this.ctx5 = createContext(5, (col << 16) | (this.c4 & 0xFFFF));
+
+      if (this.extra == true)
+        this.setBinaryContext6();
+
+      this.computePrediction(false, this.pendingSseBit);
+      return;
+    }
+
     // Select Neural Net
     this.mixer = this.mixers[(this.c4 & this.mixersMask) + ((this.contextMatchLen != 0) ? 1 : 0)];
 
     // Add contexts to NN
     this.ctx0 = (this.c4 & 0xFF) << 8;
     this.ctx1 = (this.c4 & 0xFFFF) << 8;
-    this.ctx2 = createContext(2, this.c4 & 0x00FFFFFF);
-    this.ctx3 = createContext(3, this.c4);
 
     if (this.binCount < (this.pos >> 2)) {
       // Mostly text or mixed
@@ -603,9 +779,7 @@ final class TPAQModel {
       this.ctx5 = this.ctx0 | (this.c8 << 16);
 
       if (this.extra == true)
-        this.ctx6 = (this.useLogicalShift == true)
-            ? hashLogical(this.c4 & MASK_FFFF0000, this.c8 >>> 16)
-            : hash(this.c4 & MASK_FFFF0000, this.c8 >> 16);
+        this.setBinaryContext6();
     }
 
     // In fixed-width records, the byte above often predicts the next byte.
@@ -619,6 +793,25 @@ final class TPAQModel {
       this.ctx5 = createContext(5, col * 0x9E3779B1 ^ (above << 16) ^ (this.c4 & 0xFFFF));
       final int idx = ((col * 257 + (this.c4 & 0xFF)) << 1) & this.mixersMask;
       this.mixer = this.mixers[idx + ((this.contextMatchLen != 0) ? 1 : 0)];
+    }
+    // In variable-length structured files/records (logs, CSVs), align
+    // high-confidence fields with the previous line's same field.
+    else if ((this.bsVersion >= 8) && (this.binCount < (this.pos >> 2)) && (this.fieldIdx < 32)) {
+      final int fPos = this.fieldPos[this.fieldIdx];
+      final int fLen = this.fieldLen[this.fieldIdx];
+
+      // Activate once vertical alignment confidence reaches 64 (~4 aligned lines),
+      // up through the previous field's trailing separator, while still in the ring buffer.
+      if ((this.fieldScore[this.fieldIdx] >= 64) && (this.fieldOff <= fLen)
+          && (Integer.compareUnsigned(this.pos - fPos, this.bufferMask) <= 0)) {
+        // Fetch the byte at the same (field, offset) on the previous line and pack
+        // (fieldIdx, clamped offset) into a 10-bit position ID to index ctx5 and the mixer.
+        final int above = this.buffer[(fPos + this.fieldOff) & this.bufferMask] & 0xFF;
+        final int fid = (this.fieldIdx << 5) | Math.min(this.fieldOff, 31);
+        this.ctx5 = createContext(5, (fid * 0x9E3779B1) ^ (above << 16) ^ (this.c4 & 0xFFFF));
+        final int idx = ((fid * 257 + (this.c4 & 0xFF)) << 1) & this.mixersMask;
+        this.mixer = this.mixers[idx + ((this.contextMatchLen != 0) ? 1 : 0)];
+      }
     }
 
     this.computePrediction(false, this.pendingSseBit);
