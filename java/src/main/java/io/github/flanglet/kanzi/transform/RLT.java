@@ -364,7 +364,10 @@ public class RLT implements ByteTransform {
 
 
     final int consumed = srcIdx - input.index;
-    final int maxDst = (consumed >= 1024) ? consumed - (consumed >> 10) : consumed;
+    // Require a stronger reduction (>= 3.1%) when every byte value is present so
+    // literal escape pairs do not hurt downstream compression on binary/multimedia blocks.
+    final int shift = hasEscape ? 5 : 10;
+    final int maxDst = (consumed >= 1024) ? consumed - (consumed >> shift) : consumed;
     res &= (dstIdx - output.index < maxDst);
     input.index = srcIdx;
     output.index = dstIdx;
