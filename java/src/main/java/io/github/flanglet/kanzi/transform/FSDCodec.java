@@ -32,6 +32,8 @@ import io.github.flanglet.kanzi.SliceByteArray;
  */
 public class FSDCodec implements ByteTransform {
   private static final int MIN_LENGTH = 1024;
+  private static final int SHUFFLE_MIN_LENGTH = 65536;
+  private static final byte SHUFFLE_CODING = (byte) 6; // bucketed (2) | raw lanes, no residual (4)
   private static final byte ESCAPE_TOKEN = (byte) 255;
   private static final byte DELTA_CODING = (byte) 0;
   private static final byte XOR_CODING = (byte) 1;
@@ -140,21 +142,23 @@ public class FSDCodec implements ByteTransform {
     return srcIdx;
   }
 
-  private static void sampleHistograms(byte[] src, int start, int count10, int count5, int[][] histo) {
+  private static void sampleHistograms(byte[] src, int start, int count10, int count5, int[][] histo, int[][] lanes) {
     for (int s = 0; s < 3; s++) {
-      int base = start + s * (2 * count5);
+      int relBase = s * (2 * count5);
+      int base = start + relBase;
       int i = count10;
+      int phase = (relBase + i) & 7;
       int p16 = Memory.LittleEndian.readInt32(src, base + i - 16);
       int p12 = Memory.LittleEndian.readInt32(src, base + i - 12);
       int p8 = Memory.LittleEndian.readInt32(src, base + i - 8);
       int p4 = Memory.LittleEndian.readInt32(src, base + i - 4);
       for (; i + 4 <= count5; i += 4) {
         int cur = Memory.LittleEndian.readInt32(src, base + i);
-        int x0 = cur;
-        histo[0][(x0 >>> 0) & 0xFF]++;
-        histo[0][(x0 >>> 8) & 0xFF]++;
-        histo[0][(x0 >>> 16) & 0xFF]++;
-        histo[0][(x0 >>> 24) & 0xFF]++;
+        lanes[(phase + 0) & 7][(cur >>> 0) & 0xFF]++;
+        lanes[(phase + 1) & 7][(cur >>> 8) & 0xFF]++;
+        lanes[(phase + 2) & 7][(cur >>> 16) & 0xFF]++;
+        lanes[(phase + 3) & 7][(cur >>> 24) & 0xFF]++;
+        phase ^= 4;
         int x1 = cur ^ ((cur << 8) | (p4 >>> 24));
         histo[1][(x1 >>> 0) & 0xFF]++;
         histo[1][(x1 >>> 8) & 0xFF]++;
@@ -188,7 +192,7 @@ public class FSDCodec implements ByteTransform {
         p16 = p12; p12 = p8; p8 = p4; p4 = cur;
       }
       for (; i < count5; i++) {
-        histo[0][(src[base+i]) & 0xFF]++;
+        lanes[(relBase + i) & 7][(src[base+i]) & 0xFF]++;
         histo[1][(src[base+i] ^ src[base+i-1]) & 0xFF]++;
         histo[2][(src[base+i] ^ src[base+i-2]) & 0xFF]++;
         histo[3][(src[base+i] ^ src[base+i-3]) & 0xFF]++;
@@ -197,9 +201,79 @@ public class FSDCodec implements ByteTransform {
         histo[6][(src[base+i] ^ src[base+i-16]) & 0xFF]++;
       }
     }
+
+    for (int b = 0; b < 256; b++)
+      histo[0][b] = lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b]
+          + lanes[4][b] + lanes[5][b] + lanes[6][b] + lanes[7][b];
   }
 
-  private static int forwardBucketed(byte[] src, int start, byte[] dst, int dstIdx, int count, int dist) {
+  // Return the best byte-lane shuffle stride (2, 4, or 8), or 0 if shuffling is not worthwhile.
+  private static int findShuffleDistance(int[][] lanes, int total, int ent0) {
+    int best = ent0;
+    int dist = 0;
+    int[] merged = new int[256];
+
+    for (int d = 2; d <= 8; d <<= 1) {
+      long ent = 0;
+
+      for (int lane = 0; lane < d; lane++) {
+        Arrays.fill(merged, 0);
+        int n = 0;
+
+        for (int k = lane; k < 8; k += d) {
+          final int[] row = lanes[k];
+
+          for (int b = 0; b < 256; b++) {
+            merged[b] += row[b];
+            n += row[b];
+          }
+        }
+
+        ent += (long) Global.computeFirstOrderEntropy1024(n, merged) * n;
+      }
+
+      final int ed = (int) (ent / total);
+
+      // Require a clear margin for finer splits to avoid overfitting smaller lane samples.
+      if ((dist == 0) || (ed * 32 < best * 31)) {
+        best = ed;
+        dist = d;
+      }
+    }
+
+    if ((ent0 - best) * 16 < ent0)
+      return 0;
+
+    return dist;
+  }
+
+  // Fallback shuffle-only mode for uncorrelated lane-structured data when delta coding does not win.
+  // Lag-1 byte equality (eq1) guards against LZ-friendly data whose matches shuffling would break.
+  private boolean tryForwardShuffle(byte[] src, byte[] dst, int count, int eq1,
+      int[][] lanes, int total, int ent0, SliceByteArray input, SliceByteArray output) {
+    if ((count < SHUFFLE_MIN_LENGTH) || (eq1 * 64 >= total))
+      return false;
+
+    final int shuffleDist = findShuffleDistance(lanes, total, ent0);
+
+    if (shuffleDist == 0)
+      return false;
+
+    int dstIdx = output.index;
+    dst[dstIdx] = SHUFFLE_CODING;
+    dst[dstIdx + 1] = (byte) shuffleDist;
+    System.arraycopy(src, input.index, dst, dstIdx + 2, shuffleDist);
+    dstIdx = forwardBucketed(src, input.index, dst, dstIdx + 2 + shuffleDist, count, shuffleDist, false);
+
+    if (this.ctx != null)
+      this.ctx.put("dataType", Global.DataType.PLANAR);
+
+    input.index += count;
+    output.index = dstIdx;
+    return true;
+  }
+
+  private static int forwardBucketed(byte[] src, int start, byte[] dst, int dstIdx, int count, int dist, boolean delta) {
     int tileLength = dist * (1 << 15);
     int[] outs = new int[8];
     int[] idxs = new int[8];
@@ -217,14 +291,17 @@ public class FSDCodec implements ByteTransform {
       int outIdx = 0;
       if (dist == 2) {
         for (; pos+8<=tileEnd; pos+=8, outIdx+=4) {
-          long z0 = zigzagSwar64(Memory.LittleEndian.readLong64(src,start+pos+0), Memory.LittleEndian.readLong64(src,start+pos+-2));
+          long a0 = Memory.LittleEndian.readLong64(src,start+pos+0);
+          long z0 = delta ? zigzagSwar64(a0, Memory.LittleEndian.readLong64(src,start+pos+-2)) : a0;
           Memory.LittleEndian.writeInt32(dst,outs[0]+outIdx, ((int) ((z0 >>> 0) & 0xFF) << 0) | ((int) ((z0 >>> 16) & 0xFF) << 8) | ((int) ((z0 >>> 32) & 0xFF) << 16) | ((int) ((z0 >>> 48) & 0xFF) << 24));
           Memory.LittleEndian.writeInt32(dst,outs[1]+outIdx, ((int) ((z0 >>> 8) & 0xFF) << 0) | ((int) ((z0 >>> 24) & 0xFF) << 8) | ((int) ((z0 >>> 40) & 0xFF) << 16) | ((int) ((z0 >>> 56) & 0xFF) << 24));
         }
       } else if (dist == 4) {
         for (; pos+16<=tileEnd; pos+=16, outIdx+=4) {
-          long z0 = zigzagSwar64(Memory.LittleEndian.readLong64(src,start+pos+0), Memory.LittleEndian.readLong64(src,start+pos+-4));
-          long z1 = zigzagSwar64(Memory.LittleEndian.readLong64(src,start+pos+8), Memory.LittleEndian.readLong64(src,start+pos+4));
+          long a0 = Memory.LittleEndian.readLong64(src,start+pos+0);
+          long a1 = Memory.LittleEndian.readLong64(src,start+pos+8);
+          long z0 = delta ? zigzagSwar64(a0, Memory.LittleEndian.readLong64(src,start+pos+-4)) : a0;
+          long z1 = delta ? zigzagSwar64(a1, Memory.LittleEndian.readLong64(src,start+pos+4)) : a1;
           Memory.LittleEndian.writeInt32(dst,outs[0]+outIdx, ((int) ((z0 >>> 0) & 0xFF) << 0) | ((int) ((z0 >>> 32) & 0xFF) << 8) | ((int) ((z1 >>> 0) & 0xFF) << 16) | ((int) ((z1 >>> 32) & 0xFF) << 24));
           Memory.LittleEndian.writeInt32(dst,outs[1]+outIdx, ((int) ((z0 >>> 8) & 0xFF) << 0) | ((int) ((z0 >>> 40) & 0xFF) << 8) | ((int) ((z1 >>> 8) & 0xFF) << 16) | ((int) ((z1 >>> 40) & 0xFF) << 24));
           Memory.LittleEndian.writeInt32(dst,outs[2]+outIdx, ((int) ((z0 >>> 16) & 0xFF) << 0) | ((int) ((z0 >>> 48) & 0xFF) << 8) | ((int) ((z1 >>> 16) & 0xFF) << 16) | ((int) ((z1 >>> 48) & 0xFF) << 24));
@@ -232,7 +309,8 @@ public class FSDCodec implements ByteTransform {
         }
       } else if (dist == 8) {
         for (; pos+8<=tileEnd; pos+=8, outIdx+=1) {
-          long z0 = zigzagSwar64(Memory.LittleEndian.readLong64(src,start+pos+0), Memory.LittleEndian.readLong64(src,start+pos+-8));
+          long a0 = Memory.LittleEndian.readLong64(src,start+pos+0);
+          long z0 = delta ? zigzagSwar64(a0, Memory.LittleEndian.readLong64(src,start+pos+-8)) : a0;
           dst[outs[0]+outIdx] = (byte) (z0 >>> 0);
           dst[outs[1]+outIdx] = (byte) (z0 >>> 8);
           dst[outs[2]+outIdx] = (byte) (z0 >>> 16);
@@ -246,7 +324,7 @@ public class FSDCodec implements ByteTransform {
       Arrays.fill(idxs, outIdx);
       for (;pos<tileEnd;pos++) {
         int lane=(pos-firstStart)&(dist-1);
-        dst[outs[lane]+idxs[lane]++] = zigzagByte(src[start+pos],src[start+pos-dist]);
+        dst[outs[lane]+idxs[lane]++] = delta ? zigzagByte(src[start+pos],src[start+pos-dist]) : src[start+pos];
       }
     }
     return dstIdx;
@@ -297,7 +375,7 @@ public class FSDCodec implements ByteTransform {
    * Default constructor.
    */
   public FSDCodec() {
-    this.bsVersion = 7;
+    this.bsVersion = 8;
   }
 
   /**
@@ -307,7 +385,7 @@ public class FSDCodec implements ByteTransform {
    */
   public FSDCodec(Map<String, Object> ctx) {
     this.ctx = ctx;
-    this.bsVersion = (ctx == null) ? 7 : (int) ctx.getOrDefault("bsVersion", 7);
+    this.bsVersion = (ctx == null) ? 8 : (int) ctx.getOrDefault("bsVersion", 8);
   }
 
   /**
@@ -351,25 +429,20 @@ public class FSDCodec implements ByteTransform {
 
     final int magic = Magic.getType(input.array, input.index);
 
-    // Skip detection except for a few candidate types
-    switch (magic) {
-      case Magic.BMP_MAGIC:
-      case Magic.RIFF_MAGIC:
-      case Magic.PBM_MAGIC:
-      case Magic.PGM_MAGIC:
-      case Magic.PPM_MAGIC:
-      case Magic.NO_MAGIC:
-        break;
-      default:
-        return false;
-    }
+    // Skip already compressed or non-multimedia known formats
+    if (Magic.isCompressed(magic) == true)
+      return false;
+
+    if ((magic != Magic.NO_MAGIC) && (Magic.isMultimedia(magic) == false))
+      return false;
 
     final byte[] src = input.array;
     final byte[] dst = output.array;
     final int count10 = count / 10;
     final int count5 = 2 * count10; // count5=count/5 does not guarantee count5=2*count10 !
     final int[][] histo = new int[7][256];
-    sampleHistograms(src, input.index, count10, count5, histo);
+    final int[][] lanes = new int[8][256];
+    sampleHistograms(src, input.index, count10, count5, histo, lanes);
 
     // Find if entropy is lower post transform
     int[] ent = new int[7];
@@ -382,8 +455,13 @@ public class FSDCodec implements ByteTransform {
         minIdx = i;
     }
 
-    // If not better, quick exit
+    final int eq1 = histo[1][0];
+
+    // If not better, try shuffle-only fallback before exiting
     if (ent[minIdx] >= ent[0]) {
+      if (this.tryForwardShuffle(src, dst, count, eq1, lanes, 3 * count10, ent[0], input, output) == true)
+        return true;
+
       if ((this.ctx != null) && (dt == Global.DataType.UNDEFINED))
         this.ctx.put("dataType", Global.detectSimpleType(3 * count10, histo[0]));
 
@@ -407,7 +485,7 @@ public class FSDCodec implements ByteTransform {
     srcIdx += dist;
     dstIdx += dist;
     if (bucketed) {
-      dstIdx = forwardBucketed(src,input.index,dst,dstIdx,count,dist);
+      dstIdx = forwardBucketed(src,input.index,dst,dstIdx,count,dist,true);
       srcIdx = srcEnd;
     } else {
       while (srcIdx+8<=srcEnd) {
@@ -514,6 +592,9 @@ public class FSDCodec implements ByteTransform {
     final int entropy = Global.computeFirstOrderEntropy1024(sampleCount, histo[1]);
 
     if (entropy * 100 >= ent[0] * 99) {
+      if (this.tryForwardShuffle(src, dst, count, eq1, lanes, 3 * count10, ent[0], input, output) == true)
+        return true;
+
       if ((this.ctx != null) && (dt == Global.DataType.UNDEFINED))
         this.ctx.put("dataType", Global.detectSimpleType(3 * count10, histo[0]));
 
@@ -571,7 +652,12 @@ public class FSDCodec implements ByteTransform {
     if ((dist < 1) || ((dist > 4) && (dist != 8) && (dist != 16)))
       return false;
 
-    if ((this.bsVersion >= 7) ? ((modeValue & ~3) != 0) : (modeValue > 1))
+    if ((this.bsVersion >= 7) ? ((modeValue & ((this.bsVersion >= 8) ? ~7 : ~3)) != 0) : (modeValue > 1))
+      return false;
+
+    final boolean shuffled = (modeValue & 4) != 0;
+
+    if ((shuffled == true) && ((mode != SHUFFLE_CODING) || ((dist != 2) && (dist != 4) && (dist != 8))))
       return false;
 
     final int dataLength = count - 2;
@@ -593,7 +679,16 @@ public class FSDCodec implements ByteTransform {
       srcIdx=srcEnd;
     } else if (bucketed) {
       int tileLength=dist*(1<<15);
-      if (coding == DELTA_CODING) {
+      if (shuffled == true) {
+        for (int tileStart=0;tileStart<dataLength;tileStart+=tileLength) {
+          int tileEnd=tileStart+Math.min(tileLength,dataLength-tileStart);
+          for (int lane=0;lane<dist;lane++) {
+            int firstPos=tileStart+lane+((tileStart==0)?dist:0);
+            for (int pos=firstPos;pos<tileEnd;pos+=dist)
+              dst[dstStart+pos]=src[srcIdx++];
+          }
+        }
+      } else if (coding == DELTA_CODING) {
         if (dist == 8) {
           srcIdx = inverseBucketedDelta8(src, dst, dstStart, dataLength, srcIdx);
         } else {

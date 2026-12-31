@@ -116,7 +116,7 @@ public class Magic {
   /**
    * Magic number for GZIP compressed files.
    */
-  public static final int GZIP_MAGIC = 0x1F8B;
+  public static final int GZIP_MAGIC = 0x1F8B08;
   /**
    * Magic number for BMP image files.
    */
@@ -142,8 +142,6 @@ public class Magic {
       ELF_MAGIC, MAC_MAGIC32, MAC_CIGAM32, MAC_MAGIC64, MAC_CIGAM64, ZSTD_MAGIC, BROTLI_MAGIC,
       CAB_MAGIC, RIFF_MAGIC, FLAC_MAGIC, XZ_MAGIC, KNZ_MAGIC, RAR_MAGIC};
 
-  private static final int[] KEYS16 = {GZIP_MAGIC, BMP_MAGIC, WIN_MAGIC};
-
   /**
    * Identifies the type of a file based on its magic number.
    *
@@ -159,19 +157,18 @@ public class Magic {
     if ((key & ~0x0F) == JPG_MAGIC)
       return key;
 
-    if (((key >> 8) == BZIP2_MAGIC) || ((key >> 8) == MP3_ID3_MAGIC))
-      return key >> 8;
+    final int key24 = key >>> 8;
+    if ((key24 == BZIP2_MAGIC) || (key24 == MP3_ID3_MAGIC) || (key24 == GZIP_MAGIC))
+      return key24;
 
     for (int i = 0; i < KEYS32.length; i++) {
       if (key == KEYS32[i])
         return key;
     }
 
-    final int key16 = key >> 16;
-    for (int i = 0; i < KEYS16.length; i++) {
-      if (key16 == KEYS16[i])
-        return key16;
-    }
+    final int key16 = key >>> 16;
+    if ((key16 == BMP_MAGIC) || (key16 == WIN_MAGIC))
+      return key16;
 
     if ((key16 == PBM_MAGIC) || (key16 == PGM_MAGIC) || (key16 == PPM_MAGIC)) {
       final int subkey = (key >> 8) & 0xFF;

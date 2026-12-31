@@ -71,6 +71,75 @@ public class ROLZCodec implements ByteTransform {
   private static final int MIN_BLOCK_SIZE = 64;
 
 
+  // Pick the ANS order for literals from estimated costs (entropy + frequency tables).
+  // Order 1 wins on most data but loses when contexts carry little information, because
+  // it pays for up to 256 frequency tables.
+  private static int selectLiteralOrder(byte[] block, int length) {
+    // Too few literals: order 1 tables would cost more than they save
+    if (length < (1 << 17))
+      return 0;
+
+    // Sample every other chunk, sparser beyond 4 MiB of literals (~2 MiB sampled
+    // per estimate), so the cost per block is bounded.
+    final int stride = Math.max(2, (length >> 21) + 1);
+    // Approximate cost of one non-zero frequency in encoded ANS tables (bits),
+    // calibrated against ANSRangeEncoder output.
+    final long TABLE_ENTRY_BITS0 = 7;
+    final long TABLE_ENTRY_BITS1 = 10;
+    // Order 0 uses 16 KiB ANS chunks: estimate per chunk to capture local adaptivity.
+    final int CHUNK0 = 1 << 14;
+    final int[] histo0 = new int[256];
+    long bits0 = 0;
+    long sampled = 0;
+
+    for (int i = 0; i < length; i += stride * CHUNK0) {
+      final int len = Math.min(CHUNK0, length - i);
+      Global.computeHistogramOrder0(block, i, i + len, histo0, false);
+      long nz = 0;
+
+      for (int j = 0; j < 256; j++)
+        nz += (histo0[j] != 0) ? 1 : 0;
+
+      // computeFirstOrderEntropy1024 returns 1/128 bit units per byte
+      bits0 += (((long) Global.computeFirstOrderEntropy1024(len, histo0) * len) >> 7)
+          + nz * TABLE_ENTRY_BITS0;
+      sampled += len;
+    }
+
+    bits0 = bits0 * length / sampled;
+
+    // Order 1 uses (16 KiB << 8) ANS chunks. Undersampling lowers the order 1 estimate
+    // (fewer contexts seen), which only biases the choice towards order 1, the
+    // historical default.
+    final int SEG1 = 1 << 16;
+    final long chunks1 = ((long) length + (1 << 22) - 1) >> 22;
+    final int[][] histo1 = new int[256][256];
+    int sampled1 = 0;
+
+    for (int i = 0; i < length; i += stride * SEG1) {
+      final int len = Math.min(SEG1, length - i);
+      Global.computeHistogramOrder1(block, i, i + len, histo1, false);
+      sampled1 += len;
+    }
+
+    long nz1 = 0;
+
+    for (int prev = 0; prev < 256; prev++) {
+      final int[] row = histo1[prev];
+
+      for (int cur = 0; cur < 256; cur++)
+        nz1 += (row[cur] != 0) ? 1 : 0;
+    }
+
+    final long bits1 = (((long) Global.computeOrder1Entropy1024(sampled1, histo1) * length) >> 7)
+        + chunks1 * nz1 * TABLE_ENTRY_BITS1;
+
+    // The static estimates are only accurate to a couple of percent: keep order 1
+    // (the historical default) unless order 0 is clearly cheaper.
+    return (bits0 * 40 < bits1 * 39) ? 0 : 1;
+  }
+
+
   /**
    * The delegate codec that performs the actual encoding/decoding.
    */
@@ -502,6 +571,7 @@ public class ROLZCodec implements ByteTransform {
             break;
 
           case DNA:
+          case PLANAR:
             delta = 8;
             this.minMatch = MIN_MATCH7;
             flags |= 4;
@@ -634,7 +704,7 @@ public class ROLZCodec implements ByteTransform {
 
         // Choose from the first chunk's literals and reuse the order for all chunks.
         if (startChunk == input.index) {
-          litOrder = (litBuf.index < (1 << 17)) ? 0 : 1;
+          litOrder = selectLiteralOrder(litBuf.array, litBuf.index);
           dst[output.index + 4] = (byte) (flags | litOrder);
         }
 
@@ -1310,7 +1380,7 @@ public class ROLZCodec implements ByteTransform {
         if (dt == Global.DataType.EXE) {
           delta = 3;
           flags |= 8;
-        } else if (dt == Global.DataType.DNA) {
+        } else if ((dt == Global.DataType.DNA) || (dt == Global.DataType.PLANAR)) {
           delta = 8;
           this.minMatch = MIN_MATCH7;
           flags |= 4;

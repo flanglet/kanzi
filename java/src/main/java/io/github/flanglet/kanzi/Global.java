@@ -81,7 +81,11 @@ public class Global {
     /**
      * Represents record-oriented columnar data.
      */
-    RECORD
+    RECORD,
+    /**
+     * Represents byte-plane (shuffled) data.
+     */
+    PLANAR
   }
 
   /**
@@ -527,6 +531,43 @@ public class Global {
 
       final long count = histo[i];
       sum += ((count * (logLength1024 - Global.log2_1024(histo[i]))) >> 3);
+    }
+
+    return (int) (sum / length);
+  }
+
+
+  /**
+   * Computes the order 1 entropy of the given 2D histogram data.
+   *
+   * @param length the total number of bytes processed
+   * @param histo the 256x256 histogram array containing bigram frequencies
+   * @return the calculated order 1 entropy scaled to the range [0..1024]
+   */
+  public static int computeOrder1Entropy1024(int length, int[][] histo) {
+    if (length == 0)
+      return 0;
+
+    long sum = 0;
+
+    for (int prev = 0; prev < 256; prev++) {
+      final int[] row = histo[prev];
+      int total = 0;
+
+      for (int cur = 0; cur < 256; cur++)
+        total += row[cur];
+
+      if (total == 0)
+        continue;
+
+      final int logTotal = Global.log2_1024(total);
+
+      for (int cur = 0; cur < 256; cur++) {
+        final int freq = row[cur];
+
+        if (freq != 0)
+          sum += (((long) freq * (logTotal - Global.log2_1024(freq))) >> 3);
+      }
     }
 
     return (int) (sum / length);
