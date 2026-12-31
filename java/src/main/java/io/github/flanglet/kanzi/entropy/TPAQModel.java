@@ -487,8 +487,31 @@ final class TPAQModel {
     this.pr = p + ((p - 2048) >>> 31);
   }
 
+  // Sum how much each byte differs from the byte `k` positions earlier (wrapping around 256)
+  // over the 1 KiB window ending at `end`.
+  private int deltaSum(int end, int k) {
+    int sum = 0;
+
+    for (int i = end - 1024; i < end; i++) {
+      final int d = ((this.buffer[i & this.bufferMask] & 0xFF)
+          - (this.buffer[(i - k) & this.bufferMask] & 0xFF)) & 0xFF;
+      sum += (d <= 128) ? d : (256 - d);
+    }
+
+    return sum;
+  }
+
   // Compare the candidate stride with its neighbor to reject runs and padding.
   private boolean checkPeriod(int end, int period) {
+    // For 3- and 4-byte audio/image samples, check that over this 1 KiB window
+    // the average byte change at `period` is < 48/byte, < 60% of both neighbors,
+    // and at least 1.5/byte (3 * 512 = 1536) smaller than both neighbors.
+    if ((period == 3) || (period == 4)) {
+      final int dk = this.deltaSum(end, period);
+      final int adj = Math.min(this.deltaSum(end, period - 1), this.deltaSum(end, period + 1));
+      return (dk < 48 * 1024) && (dk * 5 < adj * 3) && (adj - dk > 3 * 512);
+    }
+
     int hits = 0;
     int adjacent = 0;
 
@@ -508,14 +531,47 @@ final class TPAQModel {
   // Detect a repeating binary record stride (2..128 bytes) by scanning the
   // last 1 KiB ending at `end`, then confirming on earlier windows.
   private int detectPeriod(int end) {
-    // Require >= 25% high-bit bytes in this 1 KiB window.
     int binWin = 0;
+    int nonText = 0;
 
     for (int i = end - 1024; i < end; i++) {
-      if ((this.buffer[i & this.bufferMask] & 0x80) != 0)
+      final int b = this.buffer[i & this.bufferMask] & 0xFF;
+
+      if (b >= 0x80) {
         binWin++;
+        nonText++;
+      } else if ((b < 32) && (b != '\t') && (b != '\n') && (b != '\r')) {
+        nonText++;
+      }
     }
 
+    // First check for 3-byte (RGB) or 4-byte (16-bit stereo audio / RGBA) sample spacing.
+    if (nonText >= 256) {
+      int bestK = 0;
+      int bestDk = 1 << 30;
+      final int prevEnd = (end <= 32768) ? (end - 8192) : (end - 32768);
+
+      for (int k = 3; k <= 4; k++) {
+        if (this.checkPeriod(end, k) && this.checkPeriod(prevEnd, k)) {
+          final int dk = this.deltaSum(end, k);
+
+          // Skip 4-byte spacing if 2-byte spacing is already closer
+          // (avoids mistaking 2-byte data for 4-byte data).
+          if ((k == 4) && (dk * 5 >= this.deltaSum(end, 2) * 3))
+            continue;
+
+          if (dk < bestDk) {
+            bestDk = dk;
+            bestK = k;
+          }
+        }
+      }
+
+      if (bestK != 0)
+        return bestK;
+    }
+
+    // Require >= 25% high-bit bytes for general binary record detection.
     if (binWin < 256)
       return 0;
 
@@ -736,11 +792,23 @@ final class TPAQModel {
     if (this.period != 0) {
       final int col = this.column;
       final int above = this.buffer[(this.pos - this.period) & this.bufferMask] & 0xFF;
-      this.mixer = this.mixers[(col << 1) & this.mixersMask];
-      this.ctx0 = col << 8;
       this.ctx1 = ((col << 8) | (this.c4 & 0xFF)) << 8;
       this.ctx4 = createContext(4, (col << 8) | above);
       this.ctx5 = createContext(5, (col << 16) | (this.c4 & 0xFFFF));
+
+      // For 3- and 4-byte audio/image samples, predict the next byte by continuing
+      // the trend of the last two samples in the same channel, and pick a mixer
+      // by channel, brightness/level band, and match state.
+      if ((this.period == 3) || (this.period == 4)) {
+        final int prev2 = this.buffer[(this.pos - (this.period << 1)) & this.bufferMask] & 0xFF;
+        final int pred = (2 * above - prev2) & 0xFF;
+        this.ctx0 = pred << 8;
+        this.mixer = this.mixers[((((col << 3) | (above >> 5)) << 1) & this.mixersMask)
+            + ((this.contextMatchLen != 0) ? 1 : 0)];
+      } else {
+        this.ctx0 = col << 8;
+        this.mixer = this.mixers[(col << 1) & this.mixersMask];
+      }
 
       if (this.extra == true)
         this.setBinaryContext6();
