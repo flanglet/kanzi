@@ -699,6 +699,15 @@ public class EXECodec implements ByteTransform {
     return (((a - ones) & ~a & high) | ((b - ones) & ~b & high) | ((c - ones) & ~c & high)) != 0;
   }
 
+  private static boolean containsByte(byte[] src, int start, int end, byte value) {
+    for (int i = start; i < end; i++) {
+      if (src[i] == value)
+        return true;
+    }
+
+    return false;
+  }
+
   /**
    * Detects the type of executable (x86 or ARM64) based on the provided byte array.
    *
@@ -746,6 +755,15 @@ public class EXECodec implements ByteTransform {
     int jumpsARM64 = 0;
     int[] histo = new int[256];
     final int end = start + count;
+
+    // The opcode scan skips bytes after an x86 0x0F prefix. Without that prefix,
+    // a plain histogram preserves the data type passed to subsequent transforms.
+    // If either 0x00 or 0xFF is absent, its minimum frequency cannot be met.
+    if ((count >= 16384) && !containsByte(src, start, end, X86_TWO_BYTE_PREFIX)
+        && (!containsByte(src, start, end, (byte) 0) || !containsByte(src, start, end, (byte) 0xFF))) {
+      Global.computeHistogramOrder0(src, start, end, histo, false);
+      return (byte) (NOT_EXE | Global.detectSimpleType(count, histo).ordinal());
+    }
 
     for (int i = start; i < end; i++) {
       if (((i & 3) == 0) && (end - i >= 8) && !exeHasSpecial(LittleEndian.readLong64(src, i))) {
