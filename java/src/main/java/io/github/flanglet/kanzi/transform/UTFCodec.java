@@ -334,7 +334,7 @@ public class UTFCodec implements ByteTransform {
     final int srcEnd = srcLimit - 4 + adjust;
     if (dstCap < 4)
       return false;
-    if ((srcEnd > srcLimit) || (srcIdx + start > srcEnd) || (start > dstCap))
+    if (srcIdx + start > srcEnd)
       return false;
 
     int dstPos = 0;

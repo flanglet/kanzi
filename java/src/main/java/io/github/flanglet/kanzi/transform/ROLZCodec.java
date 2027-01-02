@@ -755,7 +755,7 @@ public class ROLZCodec implements ByteTransform {
       dst[dstIdx++] = src[srcEnd + 3];
       input.index = srcEnd + 4;
       output.index = dstIdx;
-      return (input.index == srcEnd + 4) && ((dstIdx - savedOutputIndex) < count);
+      return (dstIdx - savedOutputIndex) < count;
     }
 
 
