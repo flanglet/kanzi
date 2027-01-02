@@ -34,28 +34,40 @@ final class CMEntropyModel {
   int c2;
   int runMask;
   final int bsVersion;
-  final int[][] counter1;
-  final int[][] counter2;
+  final char[][] counter1;
+  final char[][] counter2;
+  final int[][] legacyCounter2;
 
   CMEntropyModel(Map<String, Object> ctx, boolean forceV8) {
     final int ver =
         forceV8 ? 8 : ((ctx == null) ? 8 : (Integer) ctx.getOrDefault("bsVersion", 8));
     this.bsVersion = ver;
-    final int offset = (ver >= 8) ? 2048 : 0;
-    final int last = (ver >= 7) ? 65535 : 65536;
-    final int sseCount = (ver >= 8) ? 1536 : 512;
-
-    this.counter1 = new int[256][257];
-    this.counter2 = new int[sseCount][17];
+    this.counter1 = new char[256][257];
 
     for (int i = 0; i < 256; i++)
-      Arrays.fill(this.counter1[i], PSCALE >> 1);
+      Arrays.fill(this.counter1[i], (char) (PSCALE >> 1));
 
-    for (int i = 0; i < sseCount; i++) {
-      for (int j = 0; j < 16; j++)
-        this.counter2[i][j] = (j << 12) + offset;
+    if (ver >= 8) {
+      this.counter2 = new char[1536][17];
+      this.legacyCounter2 = null;
 
-      this.counter2[i][16] = last;
+      for (int i = 0; i < 1536; i++) {
+        for (int j = 0; j < 16; j++)
+          this.counter2[i][j] = (char) ((j << 12) + 2048);
+
+        this.counter2[i][16] = (char) 65535;
+      }
+    } else {
+      final int last = (ver >= 7) ? 65535 : 65536;
+      this.counter2 = null;
+      this.legacyCounter2 = new int[512][17];
+
+      for (int i = 0; i < 512; i++) {
+        for (int j = 0; j < 16; j++)
+          this.legacyCounter2[i][j] = j << 12;
+
+        this.legacyCounter2[i][16] = last;
+      }
     }
   }
 }

@@ -89,8 +89,8 @@ public final class CMEntropyEncoder implements EntropyEncoder {
     final long bufSize = (long) length + (long) extra;
     this.ensureCapacity((int) Math.min(bufSize, Integer.MAX_VALUE));
 
-    final int[][] counter1 = this.model.counter1;
-    final int[][] counter2 = this.model.counter2;
+    final char[][] counter1 = this.model.counter1;
+    final char[][] counter2 = this.model.counter2;
 
     while (startChunk < end) {
       final int chunkSize = Math.min(length, end - startChunk);
@@ -114,7 +114,7 @@ public final class CMEntropyEncoder implements EntropyEncoder {
 
         for (int bp = 7; bp >= 0; bp--) {
           final int ctx = (v + 256) >>> (bp + 1);
-          final int[] pc1 = counter1[ctx];
+          final char[] pc1 = counter1[ctx];
           final int a = pc1[256];
           final int b = pc1[c1];
           final int p = (13 * (a + b) + 6 * pc1[c2]) >> 5;
@@ -127,7 +127,7 @@ public final class CMEntropyEncoder implements EntropyEncoder {
           //   so far and c1's bit is 0, 0x400 = matches c1 so far and c1's bit is 1).
           final int shifted = c1WithSentinel >>> bp;
           final int c1Match = ((shifted >>> 1) == ctx) ? (0x200 << (shifted & 1)) : 0;
-          final int[] pc2 = counter2[ctx | runMask | c1Match];
+          final char[] pc2 = counter2[ctx | runMask | c1Match];
           final int idx = p >>> 12;
           final int c20 = pc2[idx];
           final int c21 = pc2[idx + 1];
@@ -139,17 +139,17 @@ public final class CMEntropyEncoder implements EntropyEncoder {
           if (bit == 0) {
             low += bound;
             range -= bound;
-            pc1[256] = a - (a >> CMEntropyModel.FAST_RATE);
-            pc1[c1] = b - (b >> CMEntropyModel.MEDIUM_RATE);
-            pc2[idx] = c20 - (c20 >> CMEntropyModel.SLOW_RATE);
-            pc2[idx + 1] = c21 - (c21 >> CMEntropyModel.SLOW_RATE);
+            pc1[256] = (char) (a - (a >> CMEntropyModel.FAST_RATE));
+            pc1[c1] = (char) (b - (b >> CMEntropyModel.MEDIUM_RATE));
+            pc2[idx] = (char) (c20 - (c20 >> CMEntropyModel.SLOW_RATE));
+            pc2[idx + 1] = (char) (c21 - (c21 >> CMEntropyModel.SLOW_RATE));
           } else {
             range = bound;
             final int offset = CMEntropyModel.PSCALE - 16;
-            pc1[256] = a - ((a - offset) >> CMEntropyModel.FAST_RATE);
-            pc1[c1] = b - ((b - offset) >> CMEntropyModel.MEDIUM_RATE);
-            pc2[idx] = c20 - ((c20 - offset) >> CMEntropyModel.SLOW_RATE);
-            pc2[idx + 1] = c21 - ((c21 - offset) >> CMEntropyModel.SLOW_RATE);
+            pc1[256] = (char) (a - ((a - offset) >> CMEntropyModel.FAST_RATE));
+            pc1[c1] = (char) (b - ((b - offset) >> CMEntropyModel.MEDIUM_RATE));
+            pc2[idx] = (char) (c20 - ((c20 - offset) >> CMEntropyModel.SLOW_RATE));
+            pc2[idx + 1] = (char) (c21 - ((c21 - offset) >> CMEntropyModel.SLOW_RATE));
           }
 
           if (range < MIN_RANGE) {
