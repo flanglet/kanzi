@@ -575,7 +575,6 @@ public class ANSRangeDecoder implements EntropyDecoder {
    * Decodes the header of the ANS compressed stream, including the log range, alphabet, and
    * frequencies.
    *
-   * @param frequencies A 2D array to store the decoded frequencies for each context and symbol.
    * @param alphabet An array to store the decoded alphabet.
    * @return The total size of the alphabet across all contexts.
    * @throws BitStreamException If an invalid bitstream is encountered (e.g., incorrect range,
