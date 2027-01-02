@@ -229,7 +229,7 @@ public class InfoPrinter implements Listener {
     if (fileName.length() > 20)
       fileName = fileName.substring(0, 18) + "..";
 
-    sb.append('|').append(spaces.substring(0, 20 - fileName.length())).append(fileName);
+    sb.append('|').append(fileName).append(spaces.substring(0, 20 - fileName.length()));
     String str = String.valueOf(info.bsVersion);
     sb.append('|').append(spaces.substring(0, 3 - str.length())).append(str);
     str = String.valueOf(info.checksumSize);
